@@ -75,7 +75,7 @@ async function checkReading(page) {
   assert.equal(await control.getAttribute('aria-pressed'), 'false');
   await page.keyboard.press('Enter');
   assert.equal(await control.getAttribute('aria-pressed'), 'true');
-  const history = page.getByText('历史观测值', { exact: true });
+  const history = page.getByText('近期逐日比值（最多 252 个共同交易日）', { exact: true });
   assert.equal(await page.locator('.history-month > summary').first().isVisible(), false);
   await history.focus();
   await page.keyboard.press('Enter');

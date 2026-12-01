@@ -538,7 +538,7 @@ def render_report(payload: Mapping | None) -> str:
         <div class="method-body" data-update="method">{_method_content(payload, quality, evidence, formal)}</div>
       </details>
       <details class="worksheet-details" id="history-details">
-        <summary>历史观测值</summary>
+        <summary>近期逐日比值（最多 252 个共同交易日）</summary>
         <div class="history-body" data-update="history">{_history_rows(valid)}</div>
       </details>
     </div>"""

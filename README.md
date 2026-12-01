@@ -24,7 +24,7 @@
 - 70/30 时间顺序切分、边界标签清除、移动区块自助置信区间；
 - 客观文本输出、严格 JSON 契约和可证伪研究报告。
 
-宏观原因归因、图表、告警、交易回测、动态插件加载不在 1A 范围内；当前在 1A 之外新增了静态插件白名单与只读 MCP/SKILL 薄接口，详见下文。完整冻结规范见 [01-SPEC.md](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc1/.planning/phases/01-evidence-baseline/01-SPEC.md)，本次公开实证见 [01-RESULTS.md](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc1/.planning/phases/01-evidence-baseline/01-RESULTS.md)。
+宏观原因归因、图表、告警、交易回测、动态插件加载不在 1A 范围内；当前在 1A 之外新增了静态插件白名单与只读 MCP/SKILL 薄接口，详见下文。完整冻结规范见 [01-SPEC.md](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc2/.planning/phases/01-evidence-baseline/01-SPEC.md)，本次公开实证见 [01-RESULTS.md](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc2/.planning/phases/01-evidence-baseline/01-RESULTS.md)。
 
 ## 安装
 
@@ -84,7 +84,7 @@ goratio update --source cn_public
 goratio mcp serve
 ```
 
-Agent 可调用的只读工具包括 `get_data_quality`、`get_ratio_snapshot`、`run_research_protocol`、`get_risk_flags` 和 `list_protocols`。MCP 输出不包含交易指令。
+Agent 可调用的只读工具包括 `get_data_quality`、`get_ratio_snapshot`、`run_research_protocol`、`get_risk_flags` 和 `list_protocols`。协议清单中的 `implemented_variants` 列出所有已实现变体，`default_variant` 标明默认变体。旧字段 `implemented_variant` 保留为默认变体的兼容别名。MCP 输出不包含交易指令。
 
 SKILL 是给 Agent 的约束手册，用于限制其只引用冻结协议、保留数据不足与风险、避免生成投资建议：
 
@@ -260,7 +260,7 @@ date,gold_close,oil_close
 2024-01-03,2042.10,73.10
 ```
 
-仓库中的 [sample-import.csv](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc1/examples/sample-import.csv) 是纯合成格式样例，不代表真实历史价格。导入命令：
+仓库中的 [sample-import.csv](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc2/examples/sample-import.csv) 是纯合成格式样例，不代表真实历史价格。导入命令：
 
 ```bash
 goratio update --source cn_public --import-csv /path/to/your-owned-data.csv
@@ -314,11 +314,11 @@ PYTHONPATH=src python3 -m compileall -q src tests
 
 ## 参与项目
 
-- 数据来源、接口稳定性和再分发边界见 [DATA_SOURCES.md](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc1/DATA_SOURCES.md)；
-- 提交代码或研究协议前请阅读 [CONTRIBUTING.md](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc1/CONTRIBUTING.md)；
-- 安全问题请按 [SECURITY.md](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc1/SECURITY.md) 私下报告；
-- 参与项目即表示同意遵守 [CODE_OF_CONDUCT.md](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc1/CODE_OF_CONDUCT.md)；
-- 版本变化见 [CHANGELOG.md](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc1/CHANGELOG.md)，学术引用元数据见 [CITATION.cff](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc1/CITATION.cff)。
+- 数据来源、接口稳定性和再分发边界见 [DATA_SOURCES.md](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc2/DATA_SOURCES.md)；
+- 提交代码或研究协议前请阅读 [CONTRIBUTING.md](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc2/CONTRIBUTING.md)；
+- 安全问题请按 [SECURITY.md](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc2/SECURITY.md) 私下报告；
+- 参与项目即表示同意遵守 [CODE_OF_CONDUCT.md](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc2/CODE_OF_CONDUCT.md)；
+- 版本变化见 [CHANGELOG.md](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc2/CHANGELOG.md)，学术引用元数据见 [CITATION.cff](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc2/CITATION.cff)。
 
 ## 局限
 
@@ -331,4 +331,4 @@ PYTHONPATH=src python3 -m compileall -q src tests
 
 ## 许可
 
-代码以 [MIT License](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc1/LICENSE) 发布。在线数据仍受各数据服务商自身条款约束，MIT 许可不授予第三方数据的再分发权。
+代码以 [MIT License](https://github.com/XucroYuri/goratio/blob/v0.1.0-rc2/LICENSE) 发布。在线数据仍受各数据服务商自身条款约束，MIT 许可不授予第三方数据的再分发权。
