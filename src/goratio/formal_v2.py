@@ -44,6 +44,7 @@ def generate_v2_formal_report(
     return {
         "protocol": PROTOCOL_V2_ID,
         "report_type": "formal_preregistered_report_draft",
+        "as_of": data.actual_period[1],
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "parameters": {
             "cost_bps": cost_bps,
@@ -68,7 +69,7 @@ def generate_v2_overview(data: PreparedMarketData) -> dict:
     return {
         "protocol": PROTOCOL_V2_ID,
         "overview": {
-            "as_of": factor.get("as_of"),
+            "as_of": formal["as_of"],
             "factor_available": factor.get("available", False),
             "factor_state": factor.get("research_state"),
             "overall_status": formal["overall_status"],

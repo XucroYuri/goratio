@@ -173,7 +173,9 @@ class CacheStore:
             )
         except FileNotFoundError as exc:
             raise CacheError(f"未找到 {source_id} 本地缓存") from exc
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        except OSError as exc:
+            raise CacheError(f"无法读取 {source_id} 缓存 {path}：{exc}") from exc
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise CacheError(f"{source_id} 缓存损坏：{exc}") from exc
 
 
@@ -204,41 +206,42 @@ class DataLoader:
     def provider_metadata(self, source_id: str) -> SourceMetadata:
         return self._provider_for(source_id).metadata
 
-    def load(self, source_id: str, *, timeout: float = 10) -> LoadedData:
-        provider = self._provider_for(source_id)
-        try:
-            raw = provider.fetch(timeout=timeout)
-            self.cache.write(raw, provenance="online")
-            return LoadedData(
-                raw=raw,
-                provenance="online",
-                cache_origin=None,
-                cache_age_hours=0.0,
-                cache_stale=False,
-                snapshot_sha256=raw_data_hash(raw),
-                warnings=(),
-            )
-        except ProviderError as online_error:
+    def load(
+        self, source_id: str, *, timeout: float = 10, cache_only: bool = False
+    ) -> LoadedData:
+        online_error = None
+        if not cache_only:
             try:
-                cached = self.cache.load(source_id)
-            except CacheError as cache_error:
-                raise DataUnavailableError(
-                    f"{online_error}；{cache_error}。可用 update --import-csv 导入自有 CSV"
-                ) from cache_error
-            warnings = [f"在线来源不可用，已降级到本地缓存：{online_error}"]
-            if cached.stale:
-                warnings.append(
-                    f"缓存已陈旧（{cached.age_hours:.1f} 小时），请核对最新交易日"
-                )
-            return LoadedData(
-                raw=cached.raw,
-                provenance="cache",
-                cache_origin=cached.provenance,
-                cache_age_hours=cached.age_hours,
-                cache_stale=cached.stale,
-                snapshot_sha256=cached.snapshot_sha256,
-                warnings=tuple(warnings),
-            )
+                return self.update(source_id, timeout=timeout)
+            except ProviderError as exc:
+                online_error = exc
+
+        try:
+            cached = self.cache.load(source_id)
+        except CacheError as exc:
+            reason = str(exc) if online_error is None else f"{online_error}。{exc}"
+            raise DataUnavailableError(
+                f"{reason}。请运行 goratio update --source {source_id}，"
+                "或在该命令后添加 --import-csv prices.csv 导入自有数据"
+            ) from exc
+        warnings = [
+            "已按 --cache-only 仅读取本地价格缓存"
+            if online_error is None
+            else f"在线来源不可用，已降级到本地缓存：{online_error}"
+        ]
+        if cached.provenance == "user_csv":
+            warnings.append(f"缓存来自自有 CSV，{source_id} 是导入时选择的来源标识")
+        if cached.stale:
+            warnings.append(f"缓存已陈旧（{cached.age_hours:.1f} 小时），请核对最新交易日")
+        return LoadedData(
+            raw=cached.raw,
+            provenance="cache",
+            cache_origin=cached.provenance,
+            cache_age_hours=cached.age_hours,
+            cache_stale=cached.stale,
+            snapshot_sha256=cached.snapshot_sha256,
+            warnings=tuple(warnings),
+        )
 
     def update(self, source_id: str, *, timeout: float = 10) -> LoadedData:
         provider = self._provider_for(source_id)
@@ -263,13 +266,13 @@ def import_standard_csv(
 ) -> RawMarketData:
     try:
         with Path(path).open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
+            reader = csv.DictReader(handle, strict=True)
             required = {"date", "gold_close", "oil_close"}
             if not required.issubset(reader.fieldnames or []):
                 raise ValueError("CSV 必须包含 date,gold_close,oil_close")
             rows = tuple(reader)
-    except OSError as exc:
-        raise ValueError(f"无法读取 CSV：{exc}") from exc
+    except (OSError, UnicodeError, csv.Error) as exc:
+        raise ValueError(f"无法读取 UTF-8 CSV {path}：{exc}") from exc
     if not rows:
         raise ValueError("CSV 不包含数据行")
     return RawMarketData(

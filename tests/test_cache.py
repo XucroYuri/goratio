@@ -2,8 +2,9 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
-from goratio.cache import CacheStore, DataLoader, import_standard_csv
+from goratio.cache import CacheStore, DataLoader, DataUnavailableError, import_standard_csv
 from goratio.providers import ProviderError, RawMarketData, SINA_METADATA
 
 
@@ -53,6 +54,46 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(loaded.provenance, "cache")
         self.assertIn("模拟在线超时", loaded.warnings[0])
         self.assertEqual(loaded.raw.oil_records[0]["close"], "80")
+
+    def test_cache_only_keeps_imported_origin_and_staleness_without_provider_or_write(self) -> None:
+        now = datetime(2026, 9, 2, 12, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            store = CacheStore(Path(directory), clock=lambda: now)
+            store.write(sample_raw(now - timedelta(hours=73)), provenance="user_csv")
+            loader = DataLoader(cache=store, providers={})
+
+            with patch.object(store, "write") as write:
+                loaded = loader.load("cn_public", cache_only=True)
+
+        write.assert_not_called()
+        self.assertEqual(loaded.raw.source, SINA_METADATA)
+        self.assertEqual(loaded.provenance, "cache")
+        self.assertEqual(loaded.cache_origin, "user_csv")
+        self.assertTrue(loaded.cache_stale)
+        self.assertEqual(loaded.cache_age_hours, 73.0)
+        self.assertTrue(any("自有 CSV" in warning for warning in loaded.warnings))
+
+    def test_cache_only_missing_source_suggests_refreshing_that_source(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = CacheStore(Path(directory) / "cache")
+            loader = DataLoader(cache=store, providers={})
+
+            with self.assertRaisesRegex(
+                DataUnavailableError, "goratio update --source yahoo_futures"
+            ):
+                loader.load("yahoo_futures", cache_only=True)
+
+            self.assertFalse(store.root.exists())
+
+    def test_cache_only_never_uses_another_sources_cache(self) -> None:
+        now = datetime(2026, 9, 2, 12, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            store = CacheStore(Path(directory), clock=lambda: now)
+            store.write(sample_raw(now))
+            loader = DataLoader(cache=store, providers={})
+
+            with self.assertRaisesRegex(DataUnavailableError, "未找到 yahoo_futures 本地缓存"):
+                loader.load("yahoo_futures", cache_only=True)
 
     def test_standard_csv_is_imported_as_user_owned_cache_input(self) -> None:
         csv_text = (

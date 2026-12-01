@@ -52,6 +52,7 @@ class ProtocolV2Tests(unittest.TestCase):
         snapshot = factor_snapshot(data)
 
         self.assertTrue(snapshot["available"])
+        self.assertNotIn("variant_b_not_implemented", snapshot["risk_flags"])
         self.assertEqual(snapshot["research_state"], "positive_research_trigger")
         self.assertLess(snapshot["factors"]["F1_valuation"]["percentile"], 0.2)
         self.assertGreater(

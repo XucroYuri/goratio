@@ -5,7 +5,7 @@
 [![GitHub Release](https://img.shields.io/github/v/release/XucroYuri/goratio?include_prereleases)](https://github.com/XucroYuri/goratio/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/XucroYuri/goratio/blob/main/LICENSE)
 
-`goratio` 是一个可复现的金油比价历史统计与概率分析 CLI。它把黄金与 WTI 原油连续期货按共同交易日对齐，展示滚动中枢，并按冻结协议执行均值回归、结构稳定性和条件远期收益研究。
+`goratio` 通过命令行和本地只读工作台展示金油比的历史统计。它把黄金与 WTI 原油连续期货按共同交易日对齐，展示滚动中枢，并按冻结协议执行均值回归、结构稳定性和条件远期收益研究。
 
 项目的目标是检验假设，而不是证明某个结论。结果为零、反向、不稳定或数据不足时都会原样保留。
 
@@ -28,7 +28,7 @@
 
 ## 安装
 
-需要 Python 3.11 或更高版本，无运行时第三方依赖。
+需要 Python 3.11 或更高版本，无运行时第三方依赖。可以从 [GitHub Releases](https://github.com/XucroYuri/goratio/releases) 下载 wheel 后用 `python -m pip install <下载的 wheel 路径>` 安装。要从源码运行，请在仓库目录执行以下命令。
 
 ```bash
 python3 -m venv .venv
@@ -46,7 +46,9 @@ PYTHONPATH=src python3 -m goratio --version
 
 ## 快速使用
 
-默认来源为 `cn_public`，默认周期为 `5y`：
+`goratio now` 查看最近一个共同交易日的金油比。运行 `goratio web serve` 后，打开终端显示的本地地址，即可查看走势图、样本和研究证据。已导入自有 CSV 时，可运行 `goratio web serve --cache-only` 直接查看本机数据。
+
+`now` 默认使用 `cn_public` 的 5 年窗口，研究工作台默认展示 10 年窗口。
 
 ```bash
 goratio now
@@ -213,19 +215,23 @@ goratio overview --period 10y --json
 goratio governance --json
 ```
 
-只读 Web 工作台以本地 HTML 导出形式开始落地：
+### 只读研究工作台
 
 ```bash
-goratio web export --period 10y --output dashboard.html
+goratio web serve
+goratio web serve --cache-only --port 0
 ```
 
-该页面包含近期金油比 SVG 走势图、当前比值、双因子状态、v2 证据门槛和风险标记；仍不包含下单或交互式交易能力。也可启动本地只读 HTTP 工作台：
+终端会显示可打开的地址。默认监听 `127.0.0.1:8765`，`--port 0` 会自动选择空闲端口。按 Ctrl+C 结束服务。
+
+工作台把最近收盘比值、走势图、数据来历和 v2 证据放在同一页。展开明细可按月份查看逐日比值，默认打开最近一个月。数据审计中提供研究口径与快照摘要。在线模式默认每 60 秒检查数据；阅读明细、选中文字或切换到后台时暂缓自动检查。可以暂停、恢复、手动刷新或取消当前读取。读取失败时页面保留上次结果与日期。禁用 JavaScript 时可打开静态快照。
 
 ```bash
-goratio web serve --period 10y --host 127.0.0.1 --port 8765
+goratio web export --output dashboard.html
+goratio web export --cache-only --json
 ```
 
-该本地 HTTP 页面默认每 60 秒自动刷新，适合作为只读研究监控。
+导出的 HTML 可以离线打开。目标已存在时，换一个文件名或显式加 `--force` 覆盖。`--json` 单独输出可解析的数据，加 `--output` 时同时保存 HTML。
 
 ## 数据来源与口径
 
@@ -260,7 +266,7 @@ date,gold_close,oil_close
 goratio update --source cn_public --import-csv /path/to/your-owned-data.csv
 ```
 
-导入记录会明确标为 `user_csv`，不会伪装成在线来源。默认缓存位于 `~/.goratio/cache`；可用 `GORATIO_CACHE_DIR` 指向其他本地目录。缓存超过 72 小时标为陈旧，但仍可在在线访问失败时用于覆盖展示，输出会保留陈旧标记。
+导入成功后，运行 `goratio now --cache-only`、`goratio analyze --cache-only` 或 `goratio web serve --cache-only` 即可用同一份快照进行研究。该选项只读所选来源的本地缓存。自有 CSV 保留 `user_csv` 来历。默认缓存位于 `~/.goratio/cache`，可用 `GORATIO_CACHE_DIR` 指定目录。超过 72 小时的缓存会标为陈旧。
 
 本仓库不打包或再分发在线价格历史。只有在你有权使用数据时才应导入；LBMA 等受许可约束的历史数据不得未经许可加入仓库。
 

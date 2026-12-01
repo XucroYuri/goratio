@@ -44,3 +44,6 @@ version = { attr = "goratio.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+goratio = ["dashboard.css", "dashboard.js"]

@@ -64,7 +64,7 @@ TOOLS = (
     },
     {
         "name": "list_protocols",
-        "description": "列出当前已冻结的研究协议版本。",
+        "description": "列出当前冻结协议及预注册草案，保留各自的状态。",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
 )
@@ -240,6 +240,13 @@ def invoke_tool(
                     "method_limitations": result["method_limitations"],
                     "disclaimer": result["disclaimer"],
                 }
+            # 单独读取任一工具的结果，也能核验行情日期和实际缓存来历。
+            payload.update({
+                "source": result["source"],
+                "cache": result["data_quality"]["cache"],
+                "actual_period": result["actual_period"],
+                "snapshot_sha256": result["snapshot_sha256"],
+            })
         else:
             raise ValueError(f"未知只读工具: {name}")
         return _tool_result(payload)

@@ -1,205 +1,177 @@
-"""只读 Web 工作台的本地 HTML 导出。
+"""自包含研究快照和只读本地工作台。"""
 
-当前不做在线服务器，只把研究结果渲染为可本地打开的自包含 HTML 页面。
-后续可在该 HTML 基础上加实时刷新，但不应新增任何交易下单能力。
-"""
-
+import hashlib
 import html
 import json
+from concurrent.futures import Future
+from functools import cache
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
+from threading import Lock
 from typing import Mapping
+from urllib.parse import urlsplit
+
+from .cache import CacheError, DataUnavailableError
+from .dashboard import render_report
+from .dataset import DataQualityError
+from .providers import ProviderError
+
+
+@cache
+def _asset(name: str) -> str:
+    return files("goratio").joinpath(name).read_text(encoding="utf-8")
 
 
 def render_dashboard_html(
-    payload: Mapping,
+    payload: Mapping | None,
     *,
-    refresh_seconds: int = None,
+    refresh_seconds: int | None = None,
+    context: str = "",
+    error: str = "",
 ) -> str:
-    """将结构化 payload 渲染为只读 HTML 页面。"""
-    e = html.escape
-    title = e("goratio 只读研究工作台")
-    ratio = payload.get("ratio", {})
-    factor = payload.get("factor", {})
-    evidence = payload.get("evidence", {})
-    risks = payload.get("risk_flags", [])
-
-    rows = []
-    if factor.get("available"):
-        valuation = factor.get("valuation") or factor.get("factors", {}).get(
-            "F1_valuation", {}
-        )
-        rows.append(
-            "<tr><td>F1 估值分位</td><td>"
-            + e(str(valuation.get("percentile")))
-            + "</td></tr>"
-        )
-        if "stability" in factor:
-            stability = factor["stability"]
-            rows.append(
-                "<tr><td>结构稳定性</td><td>"
-                + e(str(stability.get("state")))
-                + "</td></tr>"
-            )
-        if "F2_trend_confirmation" in factor.get("factors", {}):
-            trend = factor["factors"]["F2_trend_confirmation"]
-            rows.append(
-                "<tr><td>黄金 252 日动量</td><td>"
-                + e(str(trend.get("gold_252d_momentum")))
-                + "</td></tr>"
-            )
-    overview = payload.get("overview", {})
-    if overview.get("overview"):
-        rows.insert(
-            0,
-            "<tr><td>v2 总体状态</td><td>"
-            + e(str(overview["overview"].get("overall_status", "未知")))
-            + "</td></tr>",
-        )
-        freeze = overview.get("formal", {}).get("freeze_checklist", {})
-        if freeze:
-            rows.insert(
-                1,
-                "<tr><td>外部评审完成</td><td>"
-                + e(str(freeze.get("external_review", "未知")))
-                + "</td></tr>",
-            )
-    if not rows:
-        rows.append("<tr><td>因子状态</td><td>不可用</td></tr>")
-
-    evidence_rows = []
-    for horizon, report in evidence.get("horizons", {}).items():
-        evidence_rows.append(
-            "<tr><td>"
-            + e(horizon)
-            + "</td><td>"
-            + e(str(report.get("evidence_status")))
-            + "</td></tr>"
-        )
-    if not evidence_rows:
-        evidence_rows.append("<tr><td>-</td><td>未运行</td></tr>")
-
-    series = payload.get("series", [])
-    chart_html = ""
-    if len(series) >= 2:
-        values = [
-            float(point.get("ratio"))
-            for point in series
-            if point.get("ratio") is not None
-        ]
-        if len(values) >= 2:
-            min_v = min(values)
-            max_v = max(values)
-            span = max(max_v - min_v, 1e-12)
-            width = 640
-            height = 160
-            points = []
-            for idx, value in enumerate(values):
-                x = width * idx / (len(values) - 1)
-                y = height - 8 - (height - 16) * (value - min_v) / span
-                points.append(f"{x:.1f},{y:.1f}")
-            chart_html = (
-                "<h2>近期金油比</h2>"
-                f"<svg viewBox=\"0 0 {width} {height}\" width=\"100%\" height=\"180\" role=\"img\" aria-label=\"金油比走势\">"
-                f"<polyline fill=\"none\" stroke=\"#1a73e8\" stroke-width=\"1.5\" points=\"{' '.join(points)}\"/></svg>"
-            )
-
-    refresh_tag = ""
-    if refresh_seconds is not None and refresh_seconds > 0:
-        refresh_tag = (
-            f'<meta http-equiv="refresh" content="{refresh_seconds}">'
-        )
-
-    return f"""<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-{refresh_tag}
-<title>{title}</title>
-<style>
-body {{ font-family: sans-serif; max-width: 760px; margin: 32px auto; padding: 0 16px; }}
-table {{ border-collapse: collapse; width: 100%; }}
-td, th {{ border: 1px solid #ccc; padding: 6px 8px; text-align: left; }}
-.risk {{ color: #a33; }}
-</style>
-</head>
-<body>
-<h1>{title}</h1>
-<p>数据来源：{e(str(payload.get('source_id')))}｜数据截至：{e(str(ratio.get('as_of', payload.get('as_of', '未知'))))}</p>
-<table>
-<tr><th>当前比值</th><td>{e(str(ratio.get('ratio', '未知')))}</td></tr>
-{''.join(rows)}
-</table>
-{chart_html}
-<h2>v2 组合证据门槛</h2>
-<table><tr><th>期限</th><th>状态</th></tr>{''.join(evidence_rows)}</table>
-<h2>风险标记</h2>
-<p class="risk">{e('、'.join(risks) if risks else '无')}</p>
-<footer><p>仅供历史统计研究与方法复现，不构成投资建议。</p></footer>
-</body>
-</html>
-"""
+    """导出文件默认完全离线。只有本地服务的实时视图会请求新数据。"""
+    live = bool(refresh_seconds and refresh_seconds > 0)
+    ready = payload is not None
+    controls = ""
+    script = ""
+    status = ""
+    if live:
+        controls = '''<div class="refresh-controls" hidden>
+<button type="button" class="refresh-button" id="refresh-button">立即刷新</button>
+<button type="button" class="auto-refresh" id="auto-refresh" aria-pressed="true">自动刷新</button>
+</div>'''
+        status = f'''<div class="page status-area" id="status-area" data-state="idle" hidden>
+<p id="refresh-status" class="refresh-status" role="status"></p>
+<p id="refresh-context" class="refresh-context"{' hidden' if ready or not context else ''}>{html.escape(context)}</p>
+</div><noscript><p class="page"><a href="/snapshot">查看最新静态快照</a></p></noscript>'''
+        script = f'<script data-interval="{int(refresh_seconds) * 1000}">{_asset("dashboard.js")}</script>'
+    elif error:
+        status = f'''<section class="page status-area" data-state="error"><h2>暂时无法读取研究数据</h2>
+<p>{html.escape(error)}</p><a href="/snapshot">重新读取快照</a></section>'''
+    return f'''<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark"><title>金油比 · goratio 只读研究工作台</title>
+<style>{_asset("dashboard.css")}</style></head><body>
+<a class="skip-link" href="#main">跳到研究数据</a>
+<header class="topbar"><div class="page topbar-inner"><div class="brand">
+<span class="brand-name" translate="no">goratio</span><h1>金油比研究工作台</h1></div>{controls}</div></header>
+{status}
+<main id="main" class="page report" tabindex="-1" data-ready="{str(ready).lower()}">{render_report(payload)}</main>
+<footer class="page footer"><p>仅供历史统计研究与方法复现，不构成投资建议。</p></footer>
+{script}</body></html>
+'''
 
 
 def make_dashboard_server(
-    payload: Mapping = None,
+    payload: Mapping | None = None,
     *,
     payload_factory=None,
     host: str = "127.0.0.1",
     port: int = 0,
+    source_id: str = "",
+    period: str = "",
+    cache_only: bool = False,
 ):
-    """创建只读本地 HTTP 服务（ThreadingHTTPServer）。
+    """并发打开的标签页共享正在执行的读取。健康检查和页面外壳无需等待数据源。"""
+    lock = Lock()
+    pending = None
+    source_name = {"cn_public": "新浪全球期货", "yahoo_futures": "Yahoo 期货"}.get(source_id, source_id)
+    period_name = {"3y": "近 3 年", "5y": "近 5 年", "10y": "近 10 年"}.get(period, period)
+    if cache_only:
+        source_name = f"本地缓存 {source_id}".strip()
+    context = " · ".join(filter(None, [source_name, period_name]))
 
-    如果传入 payload_factory，则每次请求重新生成 HTML，支持真正的自动刷新。
-    """
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    def current_html():
-        if payload_factory is not None:
-            return render_dashboard_html(payload_factory(), refresh_seconds=60)
-        return render_dashboard_html(payload, refresh_seconds=60)
+    def load():
+        nonlocal pending
+        if payload_factory is None:
+            return payload
+        with lock:
+            owner = pending is None
+            if owner:
+                pending = Future()
+            result = pending
+        if owner:
+            try:
+                result.set_result(payload_factory())
+            except Exception as exc:
+                result.set_exception(exc)
+            finally:
+                with lock:
+                    pending = None
+        return result.result()
 
     class DashboardHandler(BaseHTTPRequestHandler):
+        def reply(self, status, body, content_type="text/html; charset=utf-8", etag=None):
+            data = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if status != 304:
+                self.send_header("Content-Length", str(len(data)))
+            if etag:
+                self.send_header("ETag", etag)
+            self.end_headers()
+            if data:
+                self.wfile.write(data)
+
         def do_GET(self):
-            if self.path in ("/", "/index.html"):
-                html = current_html()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(html.encode("utf-8"))))
-                self.end_headers()
-                self.wfile.write(html.encode("utf-8"))
-            elif self.path == "/health":
-                body = b'{"status":"ok"}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+            path = urlsplit(self.path).path
+            try:
+                if path == "/health":
+                    self.reply(200, '{"status":"ok"}', "application/json")
+                elif path in ("/", "/index.html"):
+                    self.reply(200, render_dashboard_html(payload, refresh_seconds=60, context=context))
+                elif path in ("/snapshot", "/report"):
+                    self.send_report(path)
+                else:
+                    self.reply(404, "页面不存在", "text/plain; charset=utf-8")
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # 标签页被关闭或用户取消了请求。
+                pass
+
+        def send_report(self, path):
+            try:
+                current = load()
+            except (CacheError, DataQualityError, DataUnavailableError, ProviderError, ValueError, OSError) as exc:
+                if path == "/snapshot":
+                    self.reply(503, render_dashboard_html(None, error=str(exc)))
+                else:
+                    self.reply(503, json.dumps({"error": str(exc)}, ensure_ascii=False), "application/json")
+                return
+            if path == "/snapshot":
+                self.reply(200, render_dashboard_html(current))
+                return
+            fragment = render_report(current)
+            tag = '"' + hashlib.sha256(fragment.encode()).hexdigest() + '"'
+            if self.headers.get("If-None-Match") == tag:
+                self.reply(304, "", etag=tag)
             else:
-                self.send_response(404)
-                self.end_headers()
+                self.reply(200, fragment, etag=tag)
 
         def log_message(self, fmt, *args):
             return
 
-    server = ThreadingHTTPServer((host, port), DashboardHandler)
-    return server
+    return ThreadingHTTPServer((host, port), DashboardHandler)
 
 
 def serve_dashboard(
-    payload: Mapping = None,
+    payload: Mapping | None = None,
     *,
     payload_factory=None,
     host: str = "127.0.0.1",
     port: int = 8765,
+    source_id: str = "",
+    period: str = "",
+    cache_only: bool = False,
+    on_start=None,
 ) -> None:
-    """运行只读本地 Web 工作台。"""
-    server = make_dashboard_server(
-        payload,
-        payload_factory=payload_factory,
-        host=host,
-        port=port,
-    )
-    try:
+    """运行只读本地服务，在绑定端口后通知调用方。"""
+    with make_dashboard_server(
+        payload, payload_factory=payload_factory, host=host, port=port,
+        source_id=source_id, period=period, cache_only=cache_only,
+    ) as server:
+        if on_start is not None:
+            on_start(*server.server_address[:2])
         server.serve_forever()
-    finally:
-        server.server_close()

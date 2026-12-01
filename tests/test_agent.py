@@ -102,6 +102,9 @@ class AgentTests(unittest.TestCase):
         payload = json.loads(response["result"]["content"][0]["text"])
         self.assertEqual(payload["as_of"], "2024-01-02")
         self.assertEqual(payload["ratio"]["ratio"], 23.75)
+        self.assertEqual(payload["source"]["provenance"], "cache")
+        self.assertEqual(payload["cache"]["origin"], "online")
+        self.assertTrue(payload["cache"]["used"])
 
     def test_protocol_list_tool_is_available_without_cache(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
