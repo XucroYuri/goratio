@@ -31,6 +31,14 @@ python -m twine check dist/*
 
 行为变更应先增加能失败的测试，再实现最小修复。网络来源测试必须使用固定响应或替身，不得依赖实时接口。
 
+工作台交互可用 Playwright 和 axe-core 复验。需要 Node.js 22+，浏览器工具单独安装在测试目录。脚本使用隔离的临时缓存和合成数据，从真实命令行启动服务，并记录布局、无障碍与交互帧间隔。
+
+```bash
+npm ci --prefix tests/browser
+(cd tests/browser && npx playwright install --with-deps chromium firefox webkit)
+npm test --prefix tests/browser
+```
+
 ## 数据与研究约束
 
 - 不提交第三方原始价格历史、真实缓存、凭据、访问令牌或含个人信息的数据。

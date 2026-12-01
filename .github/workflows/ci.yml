@@ -72,10 +72,27 @@ jobs:
       - name: 校验包元数据
         run: python -m twine check dist/*
 
+  browser_tests:
+    name: 工作台浏览器与无障碍测试
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: tests/browser
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 安装测试工具与浏览器
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium firefox webkit
+      - name: 验证工作台状态与无障碍
+        run: npm test
+
   release_gate:
     name: release-gate
     if: ${{ always() }}
-    needs: [unit_tests, platform_tests, package]
+    needs: [unit_tests, platform_tests, package, browser_tests]
     runs-on: ubuntu-latest
     steps:
       - name: 汇总必要检查
@@ -83,7 +100,9 @@ jobs:
           UNIT_RESULT: ${{ needs.unit_tests.result }}
           PLATFORM_RESULT: ${{ needs.platform_tests.result }}
           PACKAGE_RESULT: ${{ needs.package.result }}
+          BROWSER_RESULT: ${{ needs.browser_tests.result }}
         run: |
           test "$UNIT_RESULT" = "success"
           test "$PLATFORM_RESULT" = "success"
           test "$PACKAGE_RESULT" = "success"
+          test "$BROWSER_RESULT" = "success"

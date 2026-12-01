@@ -3,3 +3,4 @@ include *.md
 include CITATION.cff
 recursive-include .planning *.md
 recursive-include examples *.csv *.md
+include tests/browser/check.mjs tests/browser/package.json tests/browser/package-lock.json

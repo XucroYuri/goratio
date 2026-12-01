@@ -1,14 +1,19 @@
+import errno
 import io
 import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from datetime import date, datetime, timezone
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
+from goratio import __version__
 from goratio.cache import CacheStore, DataLoader
 from goratio.cli import build_parser, main
-from goratio.providers import RawMarketData, SINA_METADATA
+from goratio.formal_v2 import generate_v2_overview
+from goratio.providers import RawMarketData, SINA_METADATA, YAHOO_METADATA
 
 
 class FixedProvider:
@@ -29,6 +34,11 @@ class FixedProvider:
         )
 
 
+class InteractiveStderr(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
 class CLITests(unittest.TestCase):
     def make_loader(self, root: Path) -> DataLoader:
         return DataLoader(
@@ -36,14 +46,88 @@ class CLITests(unittest.TestCase):
             providers={"cn_public": FixedProvider()},
         )
 
-    def test_version_uses_release_candidate_package_version(self) -> None:
+    def test_version_uses_package_version(self) -> None:
         output = io.StringIO()
 
         with redirect_stdout(output), self.assertRaises(SystemExit) as raised:
             build_parser().parse_args(["--version"])
 
         self.assertEqual(raised.exception.code, 0)
-        self.assertEqual(output.getvalue(), "goratio 0.1.0rc1\n")
+        self.assertEqual(output.getvalue(), f"goratio {__version__}\n")
+
+    def test_help_explains_cache_only_and_lists_command_defaults(self) -> None:
+        output = io.StringIO()
+
+        with redirect_stdout(output), self.assertRaises(SystemExit):
+            build_parser().parse_args(["now", "--help"])
+
+        help_text = output.getvalue()
+        self.assertIn("--cache-only", help_text)
+        self.assertIn("仅读取本地价格缓存", help_text)
+        self.assertIn("默认 5y", help_text)
+        self.assertIn("默认 cn_public", help_text)
+
+    def test_online_progress_is_flushed_to_tty_stderr_before_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            loader = self.make_loader(Path(directory))
+            errors = InteractiveStderr()
+            output = io.StringIO()
+
+            def fetch(*, timeout):
+                self.assertIn("正在获取", errors.getvalue())
+                self.assertEqual(timeout, 2.0)
+                flush.assert_called()
+                return FixedProvider().fetch()
+
+            with (
+                patch.object(errors, "flush", wraps=errors.flush) as flush,
+                patch.object(loader.providers["cn_public"], "fetch", side_effect=fetch),
+            ):
+                exit_code = main(
+                    ["now", "--timeout", "2", "--json"],
+                    loader=loader,
+                    today=lambda: date(2024, 1, 4),
+                    stdout=output,
+                    stderr=errors,
+                )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(json.loads(output.getvalue())["ratio"]["ratio"], 23.75)
+        self.assertNotIn("正在获取", output.getvalue())
+
+    def test_now_human_labels_and_percentages_do_not_change_json_fractions(self) -> None:
+        raw = FixedProvider().fetch()
+        dates = [(date(2023, 1, 1) + timedelta(days=i)).isoformat() for i in range(252)]
+        raw = replace(
+            raw,
+            gold_records=tuple(
+                {"date": day, "close": 120 if day == dates[-1] else 100} for day in dates
+            ),
+            oil_records=tuple({"date": day, "close": 5} for day in dates),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            cache = CacheStore(Path(directory), clock=lambda: raw.retrieved_at)
+            cache.write(raw)
+            loader = DataLoader(cache=cache, providers={})
+            outputs = []
+            for flags in ([], ["--json"]):
+                output = io.StringIO()
+                self.assertEqual(main(
+                    ["now", "--cache-only", *flags],
+                    loader=loader,
+                    today=lambda: date(2024, 1, 4),
+                    stdout=output,
+                    stderr=io.StringIO(),
+                ), 0)
+                outputs.append(output.getvalue())
+
+        self.assertIn("历史不足", outputs[0])
+        self.assertIn("20.00%", outputs[0])
+        self.assertIn("100.00%", outputs[0])
+        self.assertNotIn("insufficient_history", outputs[0])
+        payload = json.loads(outputs[1])
+        self.assertAlmostEqual(payload["ratio"]["deviation"], 0.2)
+        self.assertEqual(payload["ratio"]["historical_percentile"], 1.0)
 
     def test_now_json_exposes_prices_coverage_and_no_evidence_conclusion(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -120,6 +204,93 @@ class CLITests(unittest.TestCase):
         self.assertEqual(payload["source"]["provenance"], "user_csv")
         self.assertEqual(cached.provenance, "user_csv")
 
+    def test_update_and_import_confirm_success_with_cache_path(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            csv_path = root / "owned.csv"
+            csv_path.write_text("date,gold_close,oil_close\n2024-01-02,1900,80\n", encoding="utf-8")
+            loader = self.make_loader(root / "cache")
+            for arguments, confirmation in (([], "已刷新在线数据"), (["--import-csv", str(csv_path)], "已导入自有 CSV")):
+                with self.subTest(arguments=arguments):
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    self.assertEqual(main(
+                        ["update", *arguments], loader=loader,
+                        today=lambda: date(2024, 1, 4), stdout=stdout, stderr=stderr,
+                    ), 0)
+                    self.assertTrue(stdout.getvalue().startswith(confirmation))
+                    self.assertIn(str(loader.cache.path_for("cn_public")), stdout.getvalue())
+                    self.assertEqual(stderr.getvalue(), "")
+
+    def test_invalid_import_leaves_existing_cache_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            csv_path = root / "invalid.csv"
+            csv_path.write_text(
+                "date,gold_close,oil_close\nnot-a-date,1900,80\n", encoding="utf-8"
+            )
+            loader = self.make_loader(root / "cache")
+            cache_path = loader.cache.write(FixedProvider().fetch())
+            original = cache_path.read_bytes()
+            output = io.StringIO()
+            errors = io.StringIO()
+
+            exit_code = main(
+                ["update", "--import-csv", str(csv_path), "--json"],
+                loader=loader,
+                today=lambda: date(2024, 1, 4),
+                stdout=output,
+                stderr=errors,
+            )
+
+            self.assertEqual(cache_path.read_bytes(), original)
+        self.assertEqual(exit_code, 2)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("共同有效价格", errors.getvalue())
+        self.assertIn("原缓存未改变", errors.getvalue())
+
+    def test_import_rejects_unrepresentable_summary_before_writing_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            csv_path = root / "extreme.csv"
+            csv_path.write_text(
+                "date,gold_close,oil_close\n2023-01-02,1e308,1\n2024-01-02,1e308,1\n",
+                encoding="utf-8",
+            )
+            loader = self.make_loader(root / "cache")
+            original = loader.cache.write(FixedProvider().fetch()).read_bytes()
+            stdout, stderr = io.StringIO(), io.StringIO()
+            self.assertEqual(main(
+                ["update", "--import-csv", str(csv_path), "--json"], loader=loader,
+                today=lambda: date(2024, 1, 4), stdout=stdout, stderr=stderr,
+            ), 2)
+            self.assertEqual(loader.cache.path_for("cn_public").read_bytes(), original)
+            self.assertIn("原缓存未改变", stderr.getvalue())
+            self.assertEqual(stdout.getvalue(), "")
+
+    def test_analyze_does_not_use_imported_caches_as_independent_sources(self) -> None:
+        raw = FixedProvider().fetch()
+        with tempfile.TemporaryDirectory() as directory:
+            loader = DataLoader(cache=CacheStore(Path(directory)), providers={})
+            for primary_origin, secondary_origin in (
+                ("user_csv", "user_csv"), ("online", "user_csv"), ("user_csv", "online")
+            ):
+                with self.subTest(primary_origin=primary_origin, secondary_origin=secondary_origin):
+                    loader.cache.write(raw, provenance=primary_origin)
+                    loader.cache.write(replace(raw, source=YAHOO_METADATA), provenance=secondary_origin)
+                    output = io.StringIO()
+                    with patch("goratio.cli.compare_source_results") as compare:
+                        exit_code = main(
+                            ["analyze", "--cache-only", "--json"],
+                            loader=loader,
+                            today=lambda: date(2024, 1, 4),
+                            stdout=output,
+                            stderr=io.StringIO(),
+                        )
+                    compare.assert_not_called()
+                    payload = json.loads(output.getvalue())
+                    self.assertEqual(exit_code, 0)
+                    self.assertEqual(payload["replication"]["cross_source_status"], "insufficient_data")
+                    self.assertIn("cross_source_replication_unverified_csv_origin", payload["risk_flags"])
 
     def test_plugin_list_json_lists_whitelist_without_loader(self) -> None:
         output = io.StringIO()
@@ -305,6 +476,224 @@ class CLITests(unittest.TestCase):
             )
         )
 
+
+    def test_cache_only_read_commands_use_existing_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            loader = DataLoader(cache=CacheStore(Path(directory)), providers={})
+            loader.cache.write(FixedProvider().fetch(), provenance="user_csv")
+            commands = (
+                ["now"], ["analyze"], ["episode"], ["episode-study"], ["tradability"],
+                ["stress"], ["factor", "status"], ["backtest"], ["overview"],
+                ["formal"], ["evidence"],
+            )
+            with patch.object(loader.cache, "write") as write:
+                for command in commands:
+                    with self.subTest(command=command):
+                        stdout, stderr = io.StringIO(), io.StringIO()
+                        self.assertEqual(main(
+                            [*command, "--cache-only", "--json"],
+                            loader=loader,
+                            today=lambda: date(2024, 1, 4),
+                            stdout=stdout,
+                            stderr=stderr,
+                        ), 0)
+                        report = json.loads(stdout.getvalue())
+                        self.assertEqual(stderr.getvalue(), "")
+                        if command[0] in {"formal", "evidence", "overview"}:
+                            self.assertEqual(report["source"]["provenance"], "cache")
+                            self.assertEqual(report["data_quality"]["cache"]["origin"], "user_csv")
+                            self.assertEqual(report["as_of"], "2024-01-02")
+                            self.assertEqual(report["observation_count"], 2)
+            write.assert_not_called()
+
+    def test_web_export_json_without_output_skips_html_and_reuses_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cache = CacheStore(Path(directory))
+            cache.write(FixedProvider().fetch(), provenance="user_csv")
+            loader = DataLoader(cache=cache, providers={})
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (
+                patch("goratio.cli.generate_v2_overview", wraps=generate_v2_overview) as overview,
+                patch("goratio.cli.render_dashboard_html") as render,
+                patch.object(cache, "write") as write,
+            ):
+                exit_code = main(
+                    ["web", "export", "--cache-only", "--json"],
+                    loader=loader,
+                    today=lambda: date(2024, 1, 4),
+                    stdout=stdout,
+                    stderr=stderr,
+                )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        render.assert_not_called()
+        write.assert_not_called()
+        overview.assert_called_once()
+        report = json.loads(stdout.getvalue())
+        self.assertIsNone(report["html_path"])
+        self.assertEqual(report["evidence"], report["overview"]["formal"]["evidence"])
+        self.assertEqual(report["ratio"]["ratio"], 23.75)
+        self.assertEqual(report["source"]["provenance"], "cache")
+        self.assertEqual(report["data_quality"]["cache"]["origin"], "user_csv")
+        self.assertEqual(report["actual_period"], ["2023-01-02", "2024-01-02"])
+        self.assertIn("stale_cache", report["risk_flags"])
+
+    def test_web_export_checks_path_before_loading_and_forces_only_on_request(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output_path = root / "dashboard.html"
+            output_path.write_text("keep this", encoding="utf-8")
+            loader = self.make_loader(root / "cache")
+            with patch.object(loader, "load") as load:
+                for invalid_path, hint in (
+                    (output_path, "--force"), (root / "missing" / "dashboard.html", "目录"),
+                    (root, "普通文件"),
+                ):
+                    with self.subTest(path=invalid_path):
+                        stdout, stderr = io.StringIO(), io.StringIO()
+                        self.assertEqual(main(
+                            ["web", "export", "--json", "--output", str(invalid_path)],
+                            loader=loader, stdout=stdout, stderr=stderr,
+                        ), 2)
+                        self.assertEqual(stdout.getvalue(), "")
+                        self.assertIn(hint, stderr.getvalue())
+                load.assert_not_called()
+            self.assertEqual(output_path.read_text(encoding="utf-8"), "keep this")
+
+            stdout, stderr = io.StringIO(), InteractiveStderr()
+            self.assertEqual(main(
+                ["web", "export", "--force", "--output", str(output_path), "--json"],
+                loader=loader,
+                today=lambda: date(2024, 1, 4),
+                stdout=stdout,
+                stderr=stderr,
+            ), 0)
+            self.assertIn("只读研究工作台", output_path.read_text(encoding="utf-8"))
+            self.assertIn(str(output_path), stderr.getvalue())
+            self.assertEqual(json.loads(stdout.getvalue())["html_path"], str(output_path))
+
+    def test_web_export_does_not_overwrite_file_created_after_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output_path = root / "dashboard.html"
+            loader = self.make_loader(root / "cache")
+
+            def fetch(*, timeout):
+                output_path.write_text("created by another process", encoding="utf-8")
+                return FixedProvider().fetch()
+
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.object(loader.providers["cn_public"], "fetch", side_effect=fetch):
+                exit_code = main(
+                    ["web", "export", "--output", str(output_path)],
+                    loader=loader,
+                    today=lambda: date(2024, 1, 4),
+                    stdout=stdout,
+                    stderr=stderr,
+                )
+
+            self.assertEqual(output_path.read_text(encoding="utf-8"), "created by another process")
+            self.assertEqual(set(root.iterdir()), {output_path, loader.cache.root})
+        self.assertEqual(exit_code, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("--force", stderr.getvalue())
+
+    def test_web_export_supports_filesystems_without_hard_links(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output_path = root / "dashboard.html"
+            loader = self.make_loader(root / "cache")
+            loader.cache.write(FixedProvider().fetch())
+            options = ["web", "export", "--cache-only", "--output", str(output_path)]
+            with patch("goratio.cli.os.link", side_effect=OSError(errno.ENOTSUP, "hard links unsupported")):
+                self.assertEqual(main(
+                    options, loader=loader, today=lambda: date(2024, 1, 4),
+                    stdout=io.StringIO(), stderr=io.StringIO(),
+                ), 0)
+            self.assertIn("只读研究工作台", output_path.read_text(encoding="utf-8"))
+            self.assertEqual(set(root.iterdir()), {output_path, loader.cache.root})
+
+    def test_failed_forced_export_preserves_existing_html(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output_path = root / "dashboard.html"
+            output_path.write_text("keep this", encoding="utf-8")
+            loader = self.make_loader(root / "cache")
+            loader.cache.write(FixedProvider().fetch())
+            stdout, stderr = io.StringIO(), io.StringIO()
+
+            with patch("goratio.cli.os.replace", side_effect=PermissionError("无法替换")):
+                self.assertEqual(main(
+                    ["web", "export", "--cache-only", "--json", "--force", "--output", str(output_path)],
+                    loader=loader, today=lambda: date(2024, 1, 4), stdout=stdout, stderr=stderr,
+                ), 2)
+
+            self.assertEqual(output_path.read_text(encoding="utf-8"), "keep this")
+            self.assertEqual(set(root.iterdir()), {output_path, loader.cache.root})
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("请检查路径和目录权限", stderr.getvalue())
+
+    def test_web_serve_reuses_research_and_refreshes_metadata_until_prices_change(self) -> None:
+        raw = FixedProvider().fetch()
+        now = raw.retrieved_at
+        with tempfile.TemporaryDirectory() as directory:
+            cache = CacheStore(Path(directory), clock=lambda: now)
+            cache.write(raw)
+            loader = DataLoader(cache=cache, providers={})
+
+            def serve(*, payload_factory, **kwargs):
+                first = payload_factory()
+                later = replace(raw, retrieved_at=now + timedelta(hours=1))
+                cache.write(later, provenance="user_csv")
+                second = payload_factory()
+                self.assertIs(first["overview"], second["overview"])
+                self.assertIs(second["evidence"], second["overview"]["formal"]["evidence"])
+                self.assertEqual(second["data_quality"]["cache"]["origin"], "user_csv")
+                self.assertNotEqual(first["snapshot_sha256"], second["snapshot_sha256"])
+
+                revised_prices = (*later.gold_records[:-1], {"date": "2024-01-02", "close": 2000})
+                cache.write(replace(later, gold_records=revised_prices))
+                third = payload_factory()
+                self.assertIsNot(second["overview"], third["overview"])
+                self.assertEqual(third["ratio"]["ratio"], 25.0)
+
+            with (
+                patch("goratio.cli.serve_dashboard", side_effect=serve),
+                patch("goratio.cli.generate_v2_overview", wraps=generate_v2_overview) as overview,
+            ):
+                self.assertEqual(main(
+                    ["web", "serve", "--cache-only"], loader=loader,
+                    today=lambda: date(2024, 1, 4), stdout=io.StringIO(), stderr=io.StringIO(),
+                ), 0)
+        self.assertEqual(overview.call_count, 2)
+
+    def test_web_serve_reports_bound_loopback_and_exits_cleanly_on_ctrl_c(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+
+        def serve(*, payload_factory, host, port, source_id, period, cache_only, on_start):
+            self.assertTrue(callable(payload_factory))
+            self.assertEqual((host, port, source_id, period, cache_only), (
+                "0.0.0.0", 0, "yahoo_futures", "3y", True,
+            ))
+            on_start("0.0.0.0", 49152)
+            self.assertIn("http://127.0.0.1:49152/", stderr.getvalue())
+            flush.assert_called()
+            raise KeyboardInterrupt
+
+        with (
+            patch("goratio.cli.serve_dashboard", side_effect=serve),
+            patch.object(stderr, "flush", wraps=stderr.flush) as flush,
+        ):
+            exit_code = main(
+                ["web", "serve", "--host", "0.0.0.0", "--port", "0",
+                 "--source", "yahoo_futures", "--period", "3y", "--cache-only"],
+                stdout=stdout, stderr=stderr,
+            )
+
+        self.assertEqual(exit_code, 130)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertNotIn("Traceback", stderr.getvalue())
 
     def test_web_export_writes_readonly_html(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

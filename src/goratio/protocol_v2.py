@@ -133,7 +133,6 @@ def factor_snapshot(data: PreparedMarketData) -> dict:
         "risk_flags": [
             "diagnostic_not_preregistered_evidence",
             "cost_and_execution_not_yet_applied",
-            "variant_b_not_implemented",
         ],
         "note": "这是预注册研究状态，不是买入/卖出建议",
     }
@@ -192,6 +191,11 @@ def build_protocol_list() -> list:
         {
             "id": PROTOCOL_V2_ID,
             "status": "draft_preregistered",
+            # Legacy clients read the singular field to discover the default variant.
+            "default_variant": "A_value_plus_trend",
             "implemented_variant": "A_value_plus_trend",
+            "implemented_variants": [
+                variant["id"] for variant in PROTOCOL_V2_SPEC["variants"] if variant["implemented"]
+            ],
         },
     ]

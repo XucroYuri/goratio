@@ -11,7 +11,7 @@ body:
     attributes:
       label: goratio 版本
       description: 请粘贴 `goratio --version` 的输出或提交 SHA。
-      placeholder: goratio 0.1.0rc1
+      placeholder: goratio 0.1.0rc2
     validations:
       required: true
   - type: input
