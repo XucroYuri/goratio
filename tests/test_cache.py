@@ -95,6 +95,23 @@ class CacheTests(unittest.TestCase):
             with self.assertRaisesRegex(DataUnavailableError, "未找到 yahoo_futures 本地缓存"):
                 loader.load("yahoo_futures", cache_only=True)
 
+    def test_unusable_online_snapshot_falls_back_without_replacing_valid_cache(self) -> None:
+        now = datetime(2026, 9, 2, tzinfo=timezone.utc)
+        valid = sample_raw(now)
+        bad = RawMarketData(valid.source, valid.gold_records, ({"date": "2024-01-02", "close": 0},), now)
+        provider = FailingProvider()
+        with tempfile.TemporaryDirectory() as directory, patch.object(provider, "fetch", return_value=bad):
+            store = CacheStore(Path(directory), clock=lambda: now)
+            store.write(valid, provenance="user_csv")
+            before = store.path_for("cn_public").read_bytes()
+            loader = DataLoader(cache=store, providers={"cn_public": provider})
+            loaded = loader.load("cn_public")
+            self.assertEqual(loaded.cache_origin, "user_csv")
+            self.assertIn("共同有效价格", loaded.warnings[0])
+            with self.assertRaisesRegex(ProviderError, "共同有效价格"):
+                loader.update("cn_public")
+            self.assertEqual(store.path_for("cn_public").read_bytes(), before)
+
     def test_standard_csv_is_imported_as_user_owned_cache_input(self) -> None:
         csv_text = (
             "date,gold_close,oil_close\n"

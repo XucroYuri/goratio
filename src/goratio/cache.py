@@ -2,14 +2,17 @@
 
 import csv
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
 from typing import Callable, Mapping, Optional, Tuple
 
+from .dataset import DataQualityError, prepare_market_data
+from .research import summarize_current
 from .providers import (
     PriceProvider,
     ProviderError,
@@ -246,6 +249,15 @@ class DataLoader:
     def update(self, source_id: str, *, timeout: float = 10) -> LoadedData:
         provider = self._provider_for(source_id)
         raw = provider.fetch(timeout=timeout)
+        try:
+            data = prepare_market_data(
+                raw, period="10y", completed_before=date.today(), provenance="online", cache_stale=False,
+            )
+            if any(not (0 < point.ratio < math.inf) for point in data.history.points):
+                raise DataQualityError("金油比超出可表示范围")
+            json.dumps(summarize_current(data.history.points, data.selected.points), allow_nan=False)
+        except (DataQualityError, ValueError, ArithmeticError) as exc:
+            raise ProviderError(f"{source_id} 返回的数据未通过校验：{exc}") from exc
         self.cache.write(raw, provenance="online")
         return LoadedData(
             raw=raw,
