@@ -76,6 +76,7 @@ async function checkReading(page) {
   await page.keyboard.press('Enter');
   assert.equal(await control.getAttribute('aria-pressed'), 'true');
   const history = page.getByText('历史观测值', { exact: true });
+  assert.equal(await page.locator('.history-month > summary').first().isVisible(), false);
   await history.focus();
   await page.keyboard.press('Enter');
   assert.equal(await page.locator('#history-details[open] tbody tr').count(), 252);

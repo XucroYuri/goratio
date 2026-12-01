@@ -534,6 +534,15 @@ th { font-weight: 600; }
 th:first-child, td[colspan] { text-align: start; }
 .audit-table th:first-child { width: 55%; }
 .history-table th:first-child { width: 44%; }
+/* Lay out only the latest month before interaction. Older month tables stay collapsed. */
+@supports selector(::details-content) {
+  #history-details::details-content { content-visibility: visible; }
+  #history-details:not([open])::details-content {
+    block-size: 0;
+    overflow: clip;
+    visibility: hidden;
+  }
+}
 .history-month { max-width: 35rem; border-block-end: 1px solid var(--rule); }
 .history-month > summary {
   min-height: 2.75rem;
