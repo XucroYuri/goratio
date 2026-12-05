@@ -2,7 +2,7 @@ import io
 import json
 import tempfile
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from goratio.agent import (
@@ -28,6 +28,23 @@ def sample_raw() -> RawMarketData:
             {"date": "2024-01-02", "close": 80},
         ),
         retrieved_at=datetime(2024, 1, 3, tzinfo=timezone.utc),
+    )
+
+
+def counterexample_raw() -> RawMarketData:
+    start = date(2023, 1, 1)
+    gold_records = []
+    oil_records = []
+    for index in range(400):
+        close = 1e-300 if index == 251 else 1e300 if index == 314 else 1.0
+        trading_date = (start + timedelta(days=index)).isoformat()
+        gold_records.append({"date": trading_date, "close": close})
+        oil_records.append({"date": trading_date, "close": close})
+    return RawMarketData(
+        source=SINA_METADATA,
+        gold_records=tuple(gold_records),
+        oil_records=tuple(oil_records),
+        retrieved_at=datetime(2024, 3, 1, tzinfo=timezone.utc),
     )
 
 
@@ -156,6 +173,33 @@ class AgentTests(unittest.TestCase):
             called = json.loads(lines[1])
             self.assertEqual(ping["result"], {})
             self.assertFalse(called["result"]["isError"])
+
+    def test_mcp_research_keeps_unavailable_status_and_strict_json(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = CacheStore(Path(directory))
+            store.write(counterexample_raw(), provenance="user_csv")
+            loader = DataLoader(cache=store, providers={})
+
+            response = invoke_tool(
+                loader,
+                "run_research_protocol",
+                {"source": "cn_public", "period": "10y"},
+                completed_before=date(2024, 3, 1),
+            )
+
+        self.assertFalse(response["isError"])
+        payload = json.loads(response["content"][0]["text"])
+        self.assertEqual(
+            payload["evidence_status"]["H3a_low_quantile_3m"],
+            "unavailable",
+        )
+        self.assertEqual(
+            payload["conditional_forward_returns"]["horizons"]["63"][
+                "unavailable_event_count"
+            ],
+            1,
+        )
+        self.assertIn("unrepresentable_numeric_result", payload["risk_flags"])
 
 
 if __name__ == "__main__":

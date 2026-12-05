@@ -12,27 +12,57 @@ from typing import Optional, Sequence
 
 from .data import AlignedPoint
 from .dataset import PreparedMarketData
-from .episodes import Episode, build_forward_episodes, chronological_split_date
-from .research import build_forward_events
+from .episodes import Episode, chronological_split_date, collapse_low_state_episodes
+from .research import (
+    UNAVAILABLE_STATUS,
+    UNREPRESENTABLE_FORWARD_RETURN,
+    UNREPRESENTABLE_RETURN_STATISTIC,
+    build_forward_events,
+)
 
 MIN_OUT_OF_SAMPLE_EPISODES = 30
 
 
-def _mean(values: Sequence[float]) -> Optional[float]:
-    return sum(values) / len(values) if values else None
+class _UnrepresentableNumber(ArithmeticError):
+    """有限输入在重抽样统计中仍超出浮点范围。"""
+
+
+def _is_finite_number(value) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except (TypeError, OverflowError):
+        return False
+
+
+def _require_finite(value):
+    if not _is_finite_number(value):
+        raise _UnrepresentableNumber
+    return value
+
+
+def _finite_mean(values: Sequence[float]) -> float:
+    total = sum(values)
+    _require_finite(total)
+    return _require_finite(total / len(values))
 
 
 def _quantile(values: Sequence[float], probability: float) -> float:
     if not values:
         return None
+    for value in values:
+        _require_finite(value)
     ordered = sorted(values)
     position = (len(ordered) - 1) * probability
     lower = math.floor(position)
     upper = math.ceil(position)
     if lower == upper:
-        return ordered[lower]
+        return _require_finite(ordered[lower])
     weight = position - lower
-    return ordered[lower] * (1 - weight) + ordered[upper] * weight
+    return _require_finite(
+        ordered[lower] * (1 - weight) + ordered[upper] * weight
+    )
 
 
 def _bootstrap_difference_ci(
@@ -45,6 +75,8 @@ def _bootstrap_difference_ci(
 ) -> Optional[list]:
     if not episode_returns or not baseline_returns:
         return None
+    for value in (*episode_returns, *baseline_returns):
+        _require_finite(value)
     generator = random.Random(seed)
     differences = []
     for _ in range(repetitions):
@@ -54,7 +86,9 @@ def _bootstrap_difference_ci(
         baseline_sample = generator.choices(
             baseline_returns, k=len(baseline_returns)
         )
-        differences.append(_mean(episode_sample) - _mean(baseline_sample))
+        differences.append(
+            _finite_mean(episode_sample) - _finite_mean(baseline_sample)
+        )
     alpha = 1 - confidence
     return [
         _quantile(differences, alpha / 2),
@@ -69,10 +103,65 @@ def _summarize_returns(returns: Sequence[float]) -> dict:
             "mean": None,
             "positive_rate": None,
         }
+    unavailable_count = sum(not _is_finite_number(value) for value in returns)
+    if unavailable_count:
+        return {
+            "sample_count": len(returns),
+            "available_sample_count": len(returns) - unavailable_count,
+            "unavailable_sample_count": unavailable_count,
+            "mean": None,
+            "positive_rate": None,
+            "status": UNAVAILABLE_STATUS,
+            "reason": UNREPRESENTABLE_FORWARD_RETURN,
+        }
+    try:
+        mean = _finite_mean(returns)
+        positive_rate = sum(value > 0 for value in returns) / len(returns)
+    except _UnrepresentableNumber:
+        return {
+            "sample_count": len(returns),
+            "available_sample_count": len(returns),
+            "unavailable_sample_count": 0,
+            "mean": None,
+            "positive_rate": None,
+            "status": UNAVAILABLE_STATUS,
+            "reason": UNREPRESENTABLE_RETURN_STATISTIC,
+        }
     return {
         "sample_count": len(returns),
-        "mean": _mean(returns),
-        "positive_rate": sum(value > 0 for value in returns) / len(returns),
+        "mean": mean,
+        "positive_rate": positive_rate,
+    }
+
+
+def _unavailable_segment(
+    episode_returns: Sequence[Optional[float]],
+    baseline_returns: Sequence[Optional[float]],
+    *,
+    reason: str,
+) -> dict:
+    def summary(values):
+        unavailable_count = sum(
+            not _is_finite_number(value) for value in values
+        )
+        return {
+            "sample_count": len(values),
+            "available_sample_count": len(values) - unavailable_count,
+            "unavailable_sample_count": unavailable_count,
+            "mean": None,
+            "positive_rate": None,
+            "status": UNAVAILABLE_STATUS,
+            "reason": reason,
+        }
+
+    return {
+        "conditional_episodes": summary(episode_returns),
+        "unconditional_daily_baseline": summary(baseline_returns),
+        "difference_mean": None,
+        "difference_ci_95": None,
+        "difference_ci_98_33": None,
+        "numeric_status": UNAVAILABLE_STATUS,
+        "numeric_reason": reason,
     }
 
 
@@ -85,31 +174,50 @@ def _segment_study(
 ) -> dict:
     episode_returns = [episode.forward_return for episode in episodes]
     baseline_returns = [event.forward_return for event in baseline]
-    conditional = _summarize_returns(episode_returns)
-    unconditional = _summarize_returns(baseline_returns)
-    difference = (
-        conditional["mean"] - unconditional["mean"]
-        if conditional["mean"] is not None and unconditional["mean"] is not None
-        else None
-    )
-    return {
-        "conditional_episodes": conditional,
-        "unconditional_daily_baseline": unconditional,
-        "difference_mean": difference,
-        "difference_ci_95": _bootstrap_difference_ci(
+    if any(
+        not _is_finite_number(value)
+        for value in (*episode_returns, *baseline_returns)
+    ):
+        return _unavailable_segment(
+            episode_returns,
+            baseline_returns,
+            reason=UNREPRESENTABLE_FORWARD_RETURN,
+        )
+    try:
+        conditional = _summarize_returns(episode_returns)
+        unconditional = _summarize_returns(baseline_returns)
+        difference = (
+            _require_finite(conditional["mean"] - unconditional["mean"])
+            if conditional["mean"] is not None
+            and unconditional["mean"] is not None
+            else None
+        )
+        difference_ci_95 = _bootstrap_difference_ci(
             episode_returns,
             baseline_returns,
             confidence=0.95,
             repetitions=repetitions,
             seed=seed,
-        ),
-        "difference_ci_98_33": _bootstrap_difference_ci(
+        )
+        difference_ci_98_33 = _bootstrap_difference_ci(
             episode_returns,
             baseline_returns,
             confidence=1 - 0.05 / 3,
             repetitions=repetitions,
             seed=seed + 1,
-        ),
+        )
+    except _UnrepresentableNumber:
+        return _unavailable_segment(
+            episode_returns,
+            baseline_returns,
+            reason=UNREPRESENTABLE_RETURN_STATISTIC,
+        )
+    return {
+        "conditional_episodes": conditional,
+        "unconditional_daily_baseline": unconditional,
+        "difference_mean": difference,
+        "difference_ci_95": difference_ci_95,
+        "difference_ci_98_33": difference_ci_98_33,
     }
 
 
@@ -123,7 +231,7 @@ def run_episode_evidence_study(
     history = data.history.points
     selected = data.selected.points
     daily_events = build_forward_events(history, selected, horizon=horizon)
-    episodes = build_forward_episodes(history, selected, horizon=horizon)
+    episodes = collapse_low_state_episodes(daily_events)
     split_date = chronological_split_date(selected)
 
     in_sample_episodes = []
@@ -164,14 +272,21 @@ def run_episode_evidence_study(
 
     oos_count = out_of_sample["conditional_episodes"]["sample_count"]
     familywise_interval = out_of_sample["difference_ci_98_33"]
-    if not data.evidence_eligible or oos_count < MIN_OUT_OF_SAMPLE_EPISODES:
+    segments = (all_sample, in_sample, out_of_sample)
+    numeric_unavailable = any(
+        segment.get("numeric_status") == UNAVAILABLE_STATUS
+        for segment in segments
+    )
+    if numeric_unavailable:
+        evidence_status = UNAVAILABLE_STATUS
+    elif not data.evidence_eligible or oos_count < MIN_OUT_OF_SAMPLE_EPISODES:
         evidence_status = "insufficient_data"
     elif familywise_interval and familywise_interval[0] > 0:
         evidence_status = "supported"
     else:
         evidence_status = "not_supported"
 
-    return {
+    result = {
         "method": "episode_oos_bootstrap_diagnostic_v2",
         "horizon_trading_days": horizon,
         "minimum_out_of_sample_episodes": MIN_OUT_OF_SAMPLE_EPISODES,
@@ -199,6 +314,27 @@ def run_episode_evidence_study(
             "仍使用相邻收盘价代理执行，未包含真实换月和 T+1 open/settle",
         ],
     }
+    if numeric_unavailable:
+        unavailable_segment = next(
+            segment
+            for segment in segments
+            if segment.get("numeric_status") == UNAVAILABLE_STATUS
+        )
+        result.update(
+            {
+                "numeric_status": UNAVAILABLE_STATUS,
+                "numeric_reason": unavailable_segment["numeric_reason"],
+                "unavailable_episode_count": sum(
+                    not _is_finite_number(episode.forward_return)
+                    for episode in episodes
+                ),
+                "unavailable_daily_event_count": sum(
+                    not _is_finite_number(event.forward_return)
+                    for event in daily_events
+                ),
+            }
+        )
+    return result
 
 
 def run_episode_evidence_bundle(

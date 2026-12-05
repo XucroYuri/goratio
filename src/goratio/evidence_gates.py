@@ -15,6 +15,7 @@ from typing import Optional
 from .backtest import run_episode_cost_backtest
 from .dataset import PreparedMarketData
 from .episode_study import run_episode_evidence_study
+from .research import UNAVAILABLE_STATUS
 
 PROTOCOL_V2_ID = "goratio-2a-v1"
 DEFAULT_COST_BPS = 20.0
@@ -50,7 +51,13 @@ def run_v2_horizon_gate(
     familywise_interval = study["out_of_sample"]["difference_ci_98_33"]
     max_drawdown = backtest["metrics"]["max_trade_equity_drawdown"]
 
-    if not data.evidence_eligible or oos_count < MIN_OUT_OF_SAMPLE_EPISODES:
+    numeric_unavailable = (
+        study.get("numeric_status") == UNAVAILABLE_STATUS
+        or backtest.get("numeric_status") == UNAVAILABLE_STATUS
+    )
+    if numeric_unavailable:
+        evidence_status = UNAVAILABLE_STATUS
+    elif not data.evidence_eligible or oos_count < MIN_OUT_OF_SAMPLE_EPISODES:
         evidence_status = "insufficient_data"
     elif not (
         familywise_interval
@@ -62,7 +69,7 @@ def run_v2_horizon_gate(
     else:
         evidence_status = "supported"
 
-    return {
+    result = {
         "protocol": PROTOCOL_V2_ID,
         "horizon_trading_days": horizon,
         "evidence_status": evidence_status,
@@ -83,12 +90,33 @@ def run_v2_horizon_gate(
                 cost_adjusted_oos_mean is not None and cost_adjusted_oos_mean > 0
             ),
             "max_trade_level_drawdown": max_drawdown,
-            "drawdown_passed": max_drawdown is None or max_drawdown < 0.2,
+            "drawdown_passed": (
+                False
+                if numeric_unavailable
+                else max_drawdown is None or max_drawdown < 0.2
+            ),
         },
         "study": study,
         "backtest": backtest,
         "note": "组合门槛为 v2 预注册草案，不等同于正式冻结验收",
     }
+    if numeric_unavailable:
+        result.update(
+            {
+                "numeric_status": UNAVAILABLE_STATUS,
+                "numeric_reason": (
+                    study.get("numeric_reason")
+                    or backtest.get("numeric_reason")
+                ),
+            }
+        )
+        result["gates"].update(
+            {
+                "numeric_status": UNAVAILABLE_STATUS,
+                "numeric_reason": result["numeric_reason"],
+            }
+        )
+    return result
 
 
 def run_v2_evidence_bundle(

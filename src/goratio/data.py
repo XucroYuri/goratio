@@ -157,7 +157,11 @@ def validate_series(
     points.sort(key=lambda point: point.date)
     if len(points) >= 4:
         log_returns = [
+            # Divide in ordinary ranges to preserve existing rounding; avoid a
+            # zero or infinite quotient when both prices are finite and positive.
             math.log(current.close / previous.close)
+            if 0 < current.close / previous.close < math.inf
+            else math.log(current.close) - math.log(previous.close)
             for previous, current in zip(points, points[1:])
         ]
         center = median(log_returns)

@@ -1,5 +1,6 @@
+import json
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from goratio.dataset import prepare_market_data
 from goratio.formal_v2 import (
@@ -22,6 +23,29 @@ def _short_raw():
             {"date": "2024-01-03", "close": 101},
         ),
         retrieved_at=datetime(2024, 1, 4, tzinfo=timezone.utc),
+    )
+
+
+def _counterexample_prepared():
+    start = date(2023, 1, 1)
+    gold_records = []
+    oil_records = []
+    for index in range(400):
+        close = 1e-300 if index == 251 else 1e300 if index == 314 else 1.0
+        trading_date = (start + timedelta(days=index)).isoformat()
+        gold_records.append({"date": trading_date, "close": close})
+        oil_records.append({"date": trading_date, "close": close})
+    return prepare_market_data(
+        RawMarketData(
+            source=SINA_METADATA,
+            gold_records=tuple(gold_records),
+            oil_records=tuple(oil_records),
+            retrieved_at=datetime(2024, 3, 1, tzinfo=timezone.utc),
+        ),
+        period="10y",
+        completed_before=date(2024, 3, 1),
+        provenance="user_csv",
+        cache_stale=False,
     )
 
 
@@ -73,6 +97,15 @@ class FormalV2Tests(unittest.TestCase):
         self.assertIn("review_url", checklist)
         self.assertIn("reviewed_by", checklist)
         self.assertFalse(checklist["date_stamp_signed"])
+
+    def test_formal_report_preserves_numeric_unavailability(self) -> None:
+        report = generate_v2_formal_report(_counterexample_prepared())
+
+        self.assertEqual(report["overall_status"], "unavailable")
+        self.assertEqual(report["horizon_status"]["63"], "unavailable")
+        self.assertEqual(report["horizon_status"]["126"], "insufficient_data")
+        self.assertEqual(report["horizon_status"]["252"], "insufficient_data")
+        json.dumps(report, ensure_ascii=False, allow_nan=False)
 
 
 if __name__ == "__main__":

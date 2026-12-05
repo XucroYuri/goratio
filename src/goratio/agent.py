@@ -86,7 +86,7 @@ _SKILL_MARKDOWN = """# goratio 研究代理 SKILL（中国大陆用户版）
 2. 只能引用已冻结协议中的结论；不得自行发明新窗口、新阈值或“更准”的统计规则。
 3. 不提供买入、卖出、仓位或收益承诺。你可以描述“研究触发状态”“统计支持”“数据不足”，但不能把统计结果转述成操作指令。
 4. 输出必须包含：数据来源、实际样本期、协议版本、数据质量、风险标记和免责声明。
-5. 如果证据状态是 `insufficient_data` 或 `not_supported`，必须原样保留，不得用叙事补全为机会。
+5. 如果证据状态是 `unavailable`、`insufficient_data` 或 `not_supported`，必须原样保留，不得用叙事补全为机会；`unavailable` 不得表述为“数据不足证明”。
 6. 如果数据来自本地缓存，要说明没有发起新的在线请求；若缓存陈旧，应提示用户通过 CLI `goratio update` 刷新。
 7. 默认用简体中文回答。面向中国大陆用户时，不假设用户可稳定访问海外数据源。
 8. 不要替用户做最终决策；可以列出“支持这种判断的证据”与“反对这种判断的证据”。
@@ -335,4 +335,3 @@ def serve(
         if response is not None:
             stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
             stdout.flush()
-

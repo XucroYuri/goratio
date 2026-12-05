@@ -33,6 +33,23 @@ def _sample_points():
     return tuple(points)
 
 
+def _counterexample_points():
+    start = date(2023, 1, 1)
+    points = []
+    for index in range(400):
+        gold = 1e-300 if index == 251 else 1e300 if index == 314 else 1.0
+        oil = 10.0 if index <= 48 else 1.0
+        points.append(
+            AlignedPoint(
+                date=start + timedelta(days=index),
+                gold_close=gold,
+                oil_close=oil,
+                ratio=gold / oil,
+            )
+        )
+    return tuple(points)
+
+
 class EpisodeConstructionTests(unittest.TestCase):
     def test_low_state_runs_are_compressed_into_episodes(self) -> None:
         history = _sample_points()
@@ -79,6 +96,23 @@ class EpisodeConstructionTests(unittest.TestCase):
         self.assertEqual(counts["episode_count"], 3)
         self.assertEqual(counts["purged_boundary_episodes"], 1)
         self.assertEqual(counts["out_of_sample_episodes"], 2)
+
+    def test_unrepresentable_episode_return_is_preserved_as_unavailable(self) -> None:
+        history = _counterexample_points()
+        summary = summarize_episode_research(history, history, horizon=63)
+
+        self.assertEqual(summary["episode_count"], 1)
+        self.assertEqual(summary["numeric_status"], "unavailable")
+        self.assertEqual(summary["episode_unavailable_count"], 1)
+        self.assertEqual(summary["episode_returns"]["unavailable_sample_count"], 1)
+        self.assertIsNone(summary["episode_returns"]["mean"])
+        self.assertEqual(len(summary["episodes"]), 1)
+        self.assertIsNone(summary["episodes"][0]["forward_return"])
+        self.assertEqual(
+            summary["episodes"][0]["forward_return_status"],
+            "unavailable",
+        )
+        json.dumps(summary, ensure_ascii=False, allow_nan=False)
 
 
 if __name__ == "__main__":

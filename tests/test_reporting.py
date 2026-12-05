@@ -1,6 +1,6 @@
 import json
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from goratio.cache import LoadedData
 from goratio.dataset import prepare_market_data
@@ -66,6 +66,57 @@ class ReportingTests(unittest.TestCase):
         self.assertIn("conditional_forward_returns", result)
         self.assertIn("stability_diagnostic", result)
         self.assertIn("仅供历史统计研究", result["disclaimer"])
+
+    def test_analysis_result_is_strict_json_when_forward_return_is_unavailable(self) -> None:
+        start = date(2023, 1, 1)
+        gold_records = []
+        oil_records = []
+        for index in range(400):
+            close = 1e-300 if index == 251 else 1e300 if index == 314 else 1.0
+            trading_date = (start + timedelta(days=index)).isoformat()
+            gold_records.append({"date": trading_date, "close": close})
+            oil_records.append({"date": trading_date, "close": close})
+        raw = RawMarketData(
+            source=SINA_METADATA,
+            gold_records=tuple(gold_records),
+            oil_records=tuple(oil_records),
+            retrieved_at=datetime(2024, 3, 1, tzinfo=timezone.utc),
+        )
+        loaded = LoadedData(
+            raw=raw,
+            provenance="cache",
+            cache_origin="user_csv",
+            cache_age_hours=0.0,
+            cache_stale=False,
+            snapshot_sha256="b" * 64,
+            warnings=(),
+        )
+        prepared = prepare_market_data(
+            raw,
+            period="10y",
+            completed_before=date(2024, 3, 1),
+            provenance="cache",
+            cache_stale=False,
+        )
+        research = run_research(
+            prepared,
+            event_bootstrap_repetitions=9,
+            structural_bootstrap_repetitions=9,
+        )
+
+        result = build_result(loaded, prepared, research=research)
+
+        self.assertEqual(
+            result["evidence_status"]["H3a_low_quantile_3m"],
+            "unavailable",
+        )
+        self.assertEqual(
+            result["conditional_forward_returns"]["horizons"]["63"][
+                "unavailable_event_count"
+            ],
+            1,
+        )
+        json.dumps(result, ensure_ascii=False, allow_nan=False)
 
 
 if __name__ == "__main__":

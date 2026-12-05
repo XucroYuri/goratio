@@ -119,6 +119,31 @@ YAHOO_METADATA = SourceMetadata(
 )
 
 
+def _response_text(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("响应必须是文本")
+    return value
+
+
+def _json_object(value: object, field: str) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError(f"{field} 必须是 JSON 对象")
+    return value
+
+
+def _nonempty_array(value: object, field: str) -> list:
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"{field} 必须是非空 JSON 数组")
+    return value
+
+
+def _daily_record(trading_date: object, close: object) -> dict:
+    for field, value in (("date", trading_date), ("close", close)):
+        if isinstance(value, (dict, list, bool)):
+            raise ValueError(f"{field} 必须是文本、数值或 null")
+    return {"date": trading_date, "close": close}
+
+
 class SinaProvider(PriceProvider):
     endpoint = (
         "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/"
@@ -136,20 +161,18 @@ class SinaProvider(PriceProvider):
     def _fetch_symbol(self, symbol: str, timeout: float):
         url = self.endpoint.format(symbol=symbol)
         try:
-            payload = self.client.get(url, timeout)
+            payload = _response_text(self.client.get(url, timeout))
             marker = payload.find("=(")
             end = payload.rfind(");")
             if marker < 0 or end <= marker:
                 raise ValueError("JSONP 外壳缺失")
-            rows = json.loads(payload[marker + 2 : end])
-            if not isinstance(rows, list) or not rows:
-                raise ValueError("返回空数据")
-            return tuple(
-                {"date": row.get("date"), "close": row.get("close")}
-                for row in rows
-                if isinstance(row, dict)
-            )
-        except (HTTPClientError, json.JSONDecodeError, ValueError) as exc:
+            rows = _nonempty_array(json.loads(payload[marker + 2 : end]), "日线记录")
+            records = []
+            for item in rows:
+                row = _json_object(item, "日线记录项")
+                records.append(_daily_record(row.get("date"), row.get("close")))
+            return tuple(records)
+        except (HTTPClientError, ValueError, RecursionError) as exc:
             raise ProviderError(
                 f"国内公开源 {symbol} 获取失败：{exc}；请稍后重试或使用本地缓存"
             ) from exc
@@ -184,33 +207,29 @@ class YahooProvider(PriceProvider):
         )
         url = f"{self.endpoint.format(symbol=urlencode_symbol(symbol))}?{query}"
         try:
-            payload = json.loads(self.client.get(url, timeout))
-            chart = payload["chart"]
-            if chart.get("error"):
+            text = _response_text(self.client.get(url, timeout))
+            payload = _json_object(json.loads(text), "响应")
+            chart = _json_object(payload.get("chart"), "chart")
+            if chart.get("error") is not None:
                 raise ValueError(str(chart["error"]))
-            result = chart.get("result")
-            if not result:
-                raise ValueError("返回空数据")
-            timestamps = result[0]["timestamp"]
-            closes = result[0]["indicators"]["quote"][0]["close"]
+            results = _nonempty_array(chart.get("result"), "result")
+            result = _json_object(results[0], "result[0]")
+            timestamps = _nonempty_array(result.get("timestamp"), "timestamp")
+            indicators = _json_object(result.get("indicators"), "indicators")
+            quotes = _nonempty_array(indicators.get("quote"), "quote")
+            quote = _json_object(quotes[0], "quote[0]")
+            closes = _nonempty_array(quote.get("close"), "close")
             if len(timestamps) != len(closes):
                 raise ValueError("日期与价格长度不一致")
-            return tuple(
-                {
-                    "date": datetime.fromtimestamp(ts, timezone.utc)
-                    .date()
-                    .isoformat(),
-                    "close": close,
-                }
-                for ts, close in zip(timestamps, closes)
-            )
-        except (
-            HTTPClientError,
-            json.JSONDecodeError,
-            KeyError,
-            TypeError,
-            ValueError,
-        ) as exc:
+
+            records = []
+            for timestamp, close in zip(timestamps, closes):
+                if type(timestamp) not in (int, float):
+                    raise ValueError("timestamp 必须是数值时间戳")
+                trading_date = datetime.fromtimestamp(timestamp, timezone.utc).date()
+                records.append(_daily_record(trading_date.isoformat(), close))
+            return tuple(records)
+        except (HTTPClientError, ValueError, OverflowError, OSError, RecursionError) as exc:
             raise ProviderError(
                 f"Yahoo {symbol} 获取失败：{exc}。请检查海外网络与代理配置，或稍后重试；程序将尝试本地缓存"
             ) from exc

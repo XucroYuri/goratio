@@ -1,14 +1,35 @@
 import json
+import tempfile
 import unittest
+from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
+from goratio.cache import CacheStore, DataLoader, DataUnavailableError
 from goratio.providers import (
     HTTPClientError,
     ProviderError,
+    RawMarketData,
+    SINA_METADATA,
     SinaProvider,
     UrllibHTTPClient,
+    YAHOO_METADATA,
     YahooProvider,
 )
+
+
+def _yahoo_chart():
+    return {
+        "chart": {
+            "result": [
+                {
+                    "timestamp": [1704153600, 1704240000],
+                    "indicators": {"quote": [{"close": [2040.5, None]}]},
+                }
+            ],
+            "error": None,
+        }
+    }
 
 
 class FakeHTTPClient:
@@ -84,21 +105,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(client.timeouts, [2.5, 2.5])
 
     def test_yahoo_parses_utc_dates_and_preserves_missing_values_for_audit(self) -> None:
-        response = json.dumps(
-            {
-                "chart": {
-                    "result": [
-                        {
-                            "timestamp": [1704153600, 1704240000],
-                            "indicators": {
-                                "quote": [{"close": [2040.5, None]}]
-                            },
-                        }
-                    ],
-                    "error": None,
-                }
-            }
-        )
+        response = json.dumps(_yahoo_chart())
         client = FakeHTTPClient({"GC%3DF": response, "CL%3DF": response})
 
         result = YahooProvider(client=client).fetch(timeout=3)
@@ -111,6 +118,83 @@ class ProviderTests(unittest.TestCase):
                 {"date": "2024-01-03", "close": None},
             ),
         )
+
+    def test_providers_report_non_text_responses(self) -> None:
+        providers = ((SinaProvider, "symbol=GC"), (YahooProvider, "GC%3DF"))
+        for provider, symbol in providers:
+            with self.subTest(provider=provider.__name__):
+                client = FakeHTTPClient({symbol: None})
+                with self.assertRaisesRegex(ProviderError, "响应必须是文本"):
+                    provider(client=client).fetch()
+
+    def test_sina_rejects_malformed_containers_instead_of_accepting_partial_rows(self) -> None:
+        valid = {"date": "2024-01-02", "close": "2040"}
+        for rows in (
+            None, {}, "text", [], [valid, []], [None],
+            [{**valid, "close": {}}], [{**valid, "date": []}],
+        ):
+            with self.subTest(rows=rows):
+                response = f"var _GC=({json.dumps(rows)});"
+                client = FakeHTTPClient({"symbol=GC": response})
+                with self.assertRaisesRegex(ProviderError, "国内公开源 GC"):
+                    SinaProvider(client=client).fetch()
+
+    def test_yahoo_rejects_malformed_chart_containers_and_timestamps(self) -> None:
+        result = ("chart", "result", 0)
+        quote = result + ("indicators", "quote")
+        close = quote + (0, "close")
+        for path, value in (
+            ((), []),
+            (("chart",), None),
+            (("chart",), "text"),
+            (("chart", "result"), {}),
+            (result, []),
+            (result + ("timestamp",), "12"),
+            (result + ("timestamp", 0), True),
+            (result + ("timestamp", 0), 10**100),
+            (result + ("indicators",), []),
+            (quote, []),
+            (quote + (0,), None),
+            (close, "12"),
+            (close, [2040.5]),
+            (close + (0,), {}),
+        ):
+            with self.subTest(path=path, value=value):
+                chart = _yahoo_chart()
+                if path:
+                    container = chart
+                    for field in path[:-1]:
+                        container = container[field]
+                    container[path[-1]] = value
+                else:
+                    chart = value
+                client = FakeHTTPClient({"GC%3DF": json.dumps(chart)})
+                with self.assertRaisesRegex(ProviderError, "Yahoo GC=F"):
+                    YahooProvider(client=client).fetch()
+
+    def test_malformed_yahoo_chart_falls_back_only_to_its_own_cache(self) -> None:
+        records = ({"date": "2024-01-02", "close": 100},)
+        now = datetime(2024, 1, 3, tzinfo=timezone.utc)
+        client = FakeHTTPClient({"GC%3DF": '{"chart":null}'})
+        with tempfile.TemporaryDirectory() as directory:
+            store = CacheStore(Path(directory), clock=lambda: now)
+            loader = DataLoader(
+                cache=store, providers={"yahoo_futures": YahooProvider(client=client)}
+            )
+            store.write(RawMarketData(SINA_METADATA, records, records, now))
+            with self.assertRaisesRegex(DataUnavailableError, "未找到 yahoo_futures 本地缓存"):
+                loader.load("yahoo_futures")
+
+            raw = RawMarketData(YAHOO_METADATA, records, records, now)
+            path = store.write(raw, provenance="user_csv")
+            original = path.read_bytes()
+            loaded = loader.load("yahoo_futures")
+            self.assertEqual(path.read_bytes(), original)
+
+        self.assertEqual(loaded.raw, raw)
+        self.assertEqual(loaded.provenance, "cache")
+        self.assertEqual(loaded.cache_origin, "user_csv")
+        self.assertIn("Yahoo GC=F", loaded.warnings[0])
 
     def test_yahoo_empty_response_has_network_troubleshooting_message(self) -> None:
         client = FakeHTTPClient({"GC%3DF": '{"chart":{"result":null,"error":null}}'})

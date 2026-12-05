@@ -1,27 +1,50 @@
 """预注册统计研究。"""
 
+from bisect import bisect_left, bisect_right, insort_right
 from dataclasses import dataclass
 from datetime import date
 import math
 import random
 from statistics import median
-from typing import Sequence
+from typing import Optional, Sequence
 
 from .data import AlignedPoint
 from .dataset import PreparedMarketData
 
 
 PROTOCOL_VERSION = "goratio-1a-v1"
+UNAVAILABLE_STATUS = "unavailable"
+UNREPRESENTABLE_FORWARD_RETURN = "unrepresentable_forward_return"
+UNREPRESENTABLE_RETURN_STATISTIC = "unrepresentable_return_statistic"
+UNREPRESENTABLE_ADF_STATISTIC = "unrepresentable_adf_statistic"
+UNREPRESENTABLE_STABILITY_STATISTIC = "unrepresentable_stability_statistic"
+UNREPRESENTABLE_CURRENT_STATISTIC = "unrepresentable_current_statistic"
 
 
 @dataclass(frozen=True)
 class ForwardEvent:
     date: date
-    forward_return: float
+    forward_return: Optional[float]
     low_state: bool
     percentile: float
     history_count: int
     outcome_date: date
+    forward_return_unavailable_reason: Optional[str] = None
+
+
+def _forward_return_observation(
+    current: AlignedPoint,
+    future: AlignedPoint,
+) -> tuple[Optional[float], Optional[str]]:
+    """计算远期简单收益；超出浮点可表示范围时保留不可评估状态。"""
+
+    try:
+        value = future.gold_close / current.gold_close - 1
+    except (OverflowError, ZeroDivisionError):
+        return None, UNREPRESENTABLE_FORWARD_RETURN
+    if not math.isfinite(value):
+        return None, UNREPRESENTABLE_FORWARD_RETURN
+    return value, None
 
 
 def _invert_matrix(matrix):
@@ -67,7 +90,30 @@ def adf_mean_reversion(points: Sequence[AlignedPoint]):
             "status": "insufficient_data",
             "limitation": "固定近似大样本临界值，不报告伪精确 p 值",
         }
-    levels = [math.log(item.ratio) for item in points]
+    try:
+        levels = [math.log(item.ratio) for item in points]
+    except (ValueError, OverflowError):
+        return {
+            "method": "ADF(1)_with_intercept",
+            "lag": 1,
+            "observation_count": len(points),
+            "t_statistic": None,
+            "critical_value_5pct": critical_value,
+            "status": UNAVAILABLE_STATUS,
+            "reason": UNREPRESENTABLE_ADF_STATISTIC,
+            "limitation": "比值超出可表示范围，未形成 ADF 结论",
+        }
+    if any(not _is_finite_number(value) for value in levels):
+        return {
+            "method": "ADF(1)_with_intercept",
+            "lag": 1,
+            "observation_count": len(points),
+            "t_statistic": None,
+            "critical_value_5pct": critical_value,
+            "status": UNAVAILABLE_STATUS,
+            "reason": UNREPRESENTABLE_ADF_STATISTIC,
+            "limitation": "比值超出可表示范围，未形成 ADF 结论",
+        }
     rows = []
     outcomes = []
     for index in range(2, len(levels)):
@@ -97,6 +143,17 @@ def adf_mean_reversion(points: Sequence[AlignedPoint]):
             "limitation": "序列缺少可估计的变化",
         }
     coefficients = _multiply_matrix_vector(inverse, xty)
+    if not all(_is_finite_number(value) for value in coefficients):
+        return {
+            "method": "ADF(1)_with_intercept",
+            "lag": 1,
+            "observation_count": len(points),
+            "t_statistic": None,
+            "critical_value_5pct": critical_value,
+            "status": UNAVAILABLE_STATUS,
+            "reason": UNREPRESENTABLE_ADF_STATISTIC,
+            "limitation": "ADF 回归中间量超出可表示范围，未形成结论",
+        }
     residuals = [
         outcome - sum(coefficient * value for coefficient, value in zip(coefficients, row))
         for row, outcome in zip(rows, outcomes)
@@ -109,6 +166,17 @@ def adf_mean_reversion(points: Sequence[AlignedPoint]):
         status = "insufficient_data"
     else:
         t_statistic = coefficients[1] / standard_error
+        if not _is_finite_number(t_statistic):
+            return {
+                "method": "ADF(1)_with_intercept",
+                "lag": 1,
+                "observation_count": len(points),
+                "t_statistic": None,
+                "critical_value_5pct": critical_value,
+                "status": UNAVAILABLE_STATUS,
+                "reason": UNREPRESENTABLE_ADF_STATISTIC,
+                "limitation": "ADF 统计量超出可表示范围，未形成结论",
+            }
         status = "supported" if t_statistic <= critical_value else "not_supported"
     return {
         "method": "ADF(1)_with_intercept",
@@ -200,7 +268,28 @@ def structural_break_diagnostic(
             "bootstrap_p_value": None,
             "status": "insufficient_data",
         }
-    values = [math.log(item.ratio) for item in points]
+    try:
+        values = [math.log(item.ratio) for item in points]
+    except (ValueError, OverflowError):
+        return {
+            **common,
+            "observation_count": count,
+            "break_date": None,
+            "sup_f": None,
+            "bootstrap_p_value": None,
+            "status": UNAVAILABLE_STATUS,
+            "reason": UNREPRESENTABLE_STABILITY_STATISTIC,
+        }
+    if any(not _is_finite_number(value) for value in values):
+        return {
+            **common,
+            "observation_count": count,
+            "break_date": None,
+            "sup_f": None,
+            "bootstrap_p_value": None,
+            "status": UNAVAILABLE_STATUS,
+            "reason": UNREPRESENTABLE_STABILITY_STATISTIC,
+        }
     observed, split = _sup_f(values, minimum_segment)
     centered = [value - sum(values) / count for value in values]
     generator = random.Random(seed)
@@ -210,6 +299,16 @@ def structural_break_diagnostic(
         simulated, _ = _sup_f(resampled, minimum_segment)
         exceedances += simulated >= observed
     p_value = (exceedances + 1) / (bootstrap_repetitions + 1)
+    if not _is_finite_number(observed) or not _is_finite_number(p_value):
+        return {
+            **common,
+            "observation_count": count,
+            "break_date": None,
+            "sup_f": None,
+            "bootstrap_p_value": None,
+            "status": UNAVAILABLE_STATUS,
+            "reason": UNREPRESENTABLE_STABILITY_STATISTIC,
+        }
     return {
         **common,
         "observation_count": count,
@@ -243,50 +342,131 @@ def build_forward_events(
     selected_end = selected[-1].date
     events = []
     window_start_index = 0
+    ranked = []
     for index, current in enumerate(history):
-        if current.date < selected_start:
-            continue
         if current.date > selected_end or index + horizon >= len(history):
             break
+        # Direct API callers can supply non-finite ratios. Preserve the reference
+        # definition (NaN compares false) while indexing ordinary finite inputs.
+        rolling_start = _years_before(current.date, 5)
+        while window_start_index < index and history[window_start_index].date < rolling_start:
+            old = history[window_start_index].ratio
+            if not math.isnan(old):
+                ranked.pop(bisect_left(ranked, old))
+            window_start_index += 1
+        if not math.isnan(current.ratio):
+            insort_right(ranked, current.ratio)
+        window_count = index - window_start_index + 1
+        if current.date < selected_start or window_count < 252:
+            continue
         future = history[index + horizon]
         if future.date > selected_end:
             continue
-        rolling_start = _years_before(current.date, 5)
-        while (
-            window_start_index < index
-            and history[window_start_index].date < rolling_start
-        ):
-            window_start_index += 1
-        trailing = history[window_start_index : index + 1]
-        if len(trailing) < 252:
-            continue
-        percentile = (
-            sum(item.ratio <= current.ratio for item in trailing) / len(trailing)
+        percentile = (0 if math.isnan(current.ratio) else bisect_right(ranked, current.ratio)) / window_count
+        forward_return, unavailable_reason = _forward_return_observation(
+            current,
+            future,
         )
         events.append(
             ForwardEvent(
                 date=current.date,
-                forward_return=future.gold_close / current.gold_close - 1,
+                forward_return=forward_return,
                 low_state=percentile <= 0.2,
                 percentile=percentile,
-                history_count=len(trailing),
+                history_count=window_count,
                 outcome_date=future.date,
+                forward_return_unavailable_reason=unavailable_reason,
             )
         )
     return tuple(events)
 
 
+class _UnrepresentableNumber(ArithmeticError):
+    """内部信号：有限输入在统计中间步骤仍超出了浮点范围。"""
+
+
+def _is_finite_number(value) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except (TypeError, OverflowError):
+        return False
+
+
+def _require_finite(value):
+    if not _is_finite_number(value):
+        raise _UnrepresentableNumber
+    return value
+
+
+def _finite_mean(values):
+    total = sum(values)
+    result = total / len(values)
+    _require_finite(total)
+    return _require_finite(result)
+
+
+def _unavailable_return_summary(events, *, reason):
+    values = [event.forward_return for event in events]
+    available_count = sum(_is_finite_number(value) for value in values)
+    return {
+        "sample_count": len(values),
+        "available_sample_count": available_count,
+        "unavailable_sample_count": len(values) - available_count,
+        "positive_rate": None,
+        "mean": None,
+        "median": None,
+        "distribution_interval_5_95": None,
+        "mean_ci_95": None,
+        "status": UNAVAILABLE_STATUS,
+        "reason": reason,
+    }
+
+
+def _unavailable_event_segment(events, *, reason):
+    conditional_events = [event for event in events if event.low_state]
+    return {
+        "period": (
+            [events[0].date.isoformat(), events[-1].date.isoformat()]
+            if events
+            else None
+        ),
+        "conditional": _unavailable_return_summary(
+            conditional_events,
+            reason=reason,
+        ),
+        "unconditional": _unavailable_return_summary(
+            events,
+            reason=reason,
+        ),
+        "difference": {
+            "mean": None,
+            "ci_95": None,
+            "familywise_ci_98_33": None,
+            "status": UNAVAILABLE_STATUS,
+            "reason": reason,
+        },
+        "numeric_status": UNAVAILABLE_STATUS,
+        "numeric_reason": reason,
+    }
+
+
 def _quantile(values, probability):
     if not values:
         return None
+    for value in values:
+        _require_finite(value)
     ordered = sorted(values)
     position = (len(ordered) - 1) * probability
     lower = math.floor(position)
     upper = math.ceil(position)
     if lower == upper:
-        return ordered[lower]
+        return _require_finite(ordered[lower])
     weight = position - lower
-    return ordered[lower] * (1 - weight) + ordered[upper] * weight
+    return _require_finite(
+        ordered[lower] * (1 - weight) + ordered[upper] * weight
+    )
 
 
 def _bootstrap_mean_interval(
@@ -299,7 +479,7 @@ def _bootstrap_mean_interval(
     effective_block = min(block_length, len(values))
     for _ in range(repetitions):
         sample = _moving_block_sample(values, effective_block, generator)
-        estimates.append(sum(sample) / len(sample))
+        estimates.append(_finite_mean(sample))
     alpha = 1 - confidence
     return [
         _quantile(estimates, alpha / 2),
@@ -318,11 +498,13 @@ def _describe_returns(events, *, repetitions, block_length, seed):
             "distribution_interval_5_95": None,
             "mean_ci_95": None,
         }
+    for value in values:
+        _require_finite(value)
     return {
         "sample_count": len(values),
         "positive_rate": sum(value > 0 for value in values) / len(values),
-        "mean": sum(values) / len(values),
-        "median": median(values),
+        "mean": _finite_mean(values),
+        "median": _require_finite(median(values)),
         "distribution_interval_5_95": [
             _quantile(values, 0.05),
             _quantile(values, 0.95),
@@ -342,6 +524,8 @@ def _bootstrap_difference_interval(
 ):
     if not events or not any(event.low_state for event in events):
         return None
+    for event in events:
+        _require_finite(event.forward_return)
     generator = random.Random(seed)
     estimates = []
     effective_block = min(block_length, len(events))
@@ -351,10 +535,7 @@ def _bootstrap_difference_interval(
         if not conditional:
             continue
         unconditional = [event.forward_return for event in sample]
-        estimates.append(
-            sum(conditional) / len(conditional)
-            - sum(unconditional) / len(unconditional)
-        )
+        estimates.append(_finite_mean(conditional) - _finite_mean(unconditional))
     if not estimates:
         return None
     alpha = 1 - confidence
@@ -367,24 +548,50 @@ def _bootstrap_difference_interval(
 def _summarize_event_segment(
     events, *, repetitions, block_length, seed
 ):
+    if any(not _is_finite_number(event.forward_return) for event in events):
+        return _unavailable_event_segment(
+            events,
+            reason=UNREPRESENTABLE_FORWARD_RETURN,
+        )
     conditional_events = [event for event in events if event.low_state]
-    conditional = _describe_returns(
-        conditional_events,
-        repetitions=repetitions,
-        block_length=block_length,
-        seed=seed,
-    )
-    unconditional = _describe_returns(
-        events,
-        repetitions=repetitions,
-        block_length=block_length,
-        seed=seed + 1,
-    )
-    difference = (
-        conditional["mean"] - unconditional["mean"]
-        if conditional["mean"] is not None and unconditional["mean"] is not None
-        else None
-    )
+    try:
+        conditional = _describe_returns(
+            conditional_events,
+            repetitions=repetitions,
+            block_length=block_length,
+            seed=seed,
+        )
+        unconditional = _describe_returns(
+            events,
+            repetitions=repetitions,
+            block_length=block_length,
+            seed=seed + 1,
+        )
+        difference = (
+            _require_finite(conditional["mean"] - unconditional["mean"])
+            if conditional["mean"] is not None
+            and unconditional["mean"] is not None
+            else None
+        )
+        difference_ci = _bootstrap_difference_interval(
+            events,
+            confidence=0.95,
+            repetitions=repetitions,
+            block_length=block_length,
+            seed=seed + 2,
+        )
+        familywise_ci = _bootstrap_difference_interval(
+            events,
+            confidence=1 - 0.05 / 3,
+            repetitions=repetitions,
+            block_length=block_length,
+            seed=seed + 3,
+        )
+    except _UnrepresentableNumber:
+        return _unavailable_event_segment(
+            events,
+            reason=UNREPRESENTABLE_RETURN_STATISTIC,
+        )
     return {
         "period": (
             [events[0].date.isoformat(), events[-1].date.isoformat()]
@@ -395,20 +602,8 @@ def _summarize_event_segment(
         "unconditional": unconditional,
         "difference": {
             "mean": difference,
-            "ci_95": _bootstrap_difference_interval(
-                events,
-                confidence=0.95,
-                repetitions=repetitions,
-                block_length=block_length,
-                seed=seed + 2,
-            ),
-            "familywise_ci_98_33": _bootstrap_difference_interval(
-                events,
-                confidence=1 - 0.05 / 3,
-                repetitions=repetitions,
-                block_length=block_length,
-                seed=seed + 3,
-            ),
+            "ci_95": difference_ci,
+            "familywise_ci_98_33": familywise_ci,
         },
     }
 
@@ -457,13 +652,20 @@ def summarize_event_records(
     )
     conditional_count = out_summary["conditional"]["sample_count"]
     familywise_interval = out_summary["difference"]["familywise_ci_98_33"]
-    if not evidence_eligible or conditional_count < 30:
+    summaries = (all_summary, in_summary, out_summary)
+    numeric_unavailable = any(
+        summary.get("numeric_status") == UNAVAILABLE_STATUS
+        for summary in summaries
+    )
+    if numeric_unavailable:
+        evidence_status = UNAVAILABLE_STATUS
+    elif not evidence_eligible or conditional_count < 30:
         evidence_status = "insufficient_data"
     elif familywise_interval and familywise_interval[0] > 0:
         evidence_status = "supported"
     else:
         evidence_status = "not_supported"
-    return {
+    result = {
         "horizon_trading_days": horizon,
         "approximate_months": {63: 3, 126: 6, 252: 12}.get(horizon),
         "low_state_threshold": 0.2,
@@ -486,6 +688,23 @@ def summarize_event_records(
         "out_of_sample": out_summary,
         "evidence_status": evidence_status,
     }
+    if numeric_unavailable:
+        unavailable_summary = next(
+            summary
+            for summary in summaries
+            if summary.get("numeric_status") == UNAVAILABLE_STATUS
+        )
+        result.update(
+            {
+                "numeric_status": UNAVAILABLE_STATUS,
+                "numeric_reason": unavailable_summary["numeric_reason"],
+                "unavailable_event_count": sum(
+                    not _is_finite_number(event.forward_return)
+                    for event in ordered
+                ),
+            }
+        )
+    return result
 
 
 def run_event_study(
@@ -524,6 +743,8 @@ def run_event_study(
 def _time_replication_status(event_study):
     comparisons = []
     for result in event_study["horizons"].values():
+        if result["evidence_status"] == UNAVAILABLE_STATUS:
+            return UNAVAILABLE_STATUS
         in_difference = result["in_sample"]["difference"]["mean"]
         out_difference = result["out_of_sample"]["difference"]["mean"]
         if in_difference is None or out_difference is None:
@@ -551,9 +772,11 @@ def run_research(
         bootstrap_repetitions=structural_bootstrap_repetitions,
     )
     if not data.evidence_eligible:
-        mean_reversion["status"] = "insufficient_data"
+        if mean_reversion["status"] != UNAVAILABLE_STATUS:
+            mean_reversion["status"] = "insufficient_data"
         mean_reversion["eligibility_gate"] = "not_met"
-        stability["status"] = "insufficient_data"
+        if stability["status"] != UNAVAILABLE_STATUS:
+            stability["status"] = "insufficient_data"
         stability["eligibility_gate"] = "not_met"
     event_study = run_event_study(
         data,
@@ -563,6 +786,7 @@ def run_research(
         "unstable": "supported",
         "stable": "not_supported",
         "insufficient_data": "insufficient_data",
+        UNAVAILABLE_STATUS: UNAVAILABLE_STATUS,
     }[stability["status"]]
     horizons = event_study["horizons"]
     evidence_status = {
@@ -582,6 +806,17 @@ def run_research(
         risk_flags.append("data_quality_findings")
     if stability["status"] == "unstable":
         risk_flags.append("structural_instability")
+    if any(
+        status == UNAVAILABLE_STATUS
+        for status in (
+            mean_reversion["status"],
+            structural_hypothesis,
+            horizons["63"]["evidence_status"],
+            horizons["126"]["evidence_status"],
+            horizons["252"]["evidence_status"],
+        )
+    ):
+        risk_flags.append("unrepresentable_numeric_result")
     risk_flags.append("cross_source_replication_not_assessed")
     unpassed = [
         hypothesis
@@ -618,7 +853,7 @@ def run_research(
 
 
 def _direction(value):
-    if value is None:
+    if not _is_finite_number(value):
         return None
     if value > 0:
         return "positive"
@@ -643,6 +878,7 @@ def compare_source_results(first, second, first_source: str, second_source: str)
     checks["stability_status_match"] = statuses[2] == statuses[3]
     checks["cross_time_supported_both"] = statuses[4:] == ["supported", "supported"]
     incomplete = "insufficient_data" in statuses
+    numeric_unavailable = UNAVAILABLE_STATUS in statuses
     for horizon in (63, 126, 252):
         key = str(horizon)
         first_horizon = first["event_study"]["horizons"][key]
@@ -661,8 +897,14 @@ def compare_source_results(first, second, first_source: str, second_source: str)
             first_status,
             second_status,
         }
+        numeric_unavailable = numeric_unavailable or UNAVAILABLE_STATUS in {
+            first_status,
+            second_status,
+        }
         incomplete = incomplete or first_direction is None or second_direction is None
-    if incomplete:
+    if numeric_unavailable:
+        status = UNAVAILABLE_STATUS
+    elif incomplete:
         status = "insufficient_data"
     else:
         status = "supported" if all(checks.values()) else "not_supported"
@@ -691,28 +933,67 @@ def summarize_current(
     ]
     full = [item.ratio for item in selected]
     rolling_ready = len(rolling) >= 252
-    rolling_center = median(rolling) if rolling_ready else None
+    rolling_center_raw = median(rolling) if rolling_ready else None
+    rolling_center = (
+        rolling_center_raw if _is_finite_number(rolling_center_raw) else None
+    )
+    gold_close = current.gold_close if _is_finite_number(current.gold_close) else None
+    oil_close = current.oil_close if _is_finite_number(current.oil_close) else None
+    current_ratio = current.ratio if _is_finite_number(current.ratio) else None
+    full_center_raw = median(full)
+    full_center = (
+        full_center_raw if _is_finite_number(full_center_raw) else None
+    )
     rolling_percentile = (
-        sum(value <= current.ratio for value in rolling) / len(rolling)
-        if rolling_ready
+        sum(value <= current_ratio for value in rolling) / len(rolling)
+        if rolling_ready and current_ratio is not None
         else None
     )
-    return {
+    full_percentile = (
+        sum(value <= current_ratio for value in full) / len(full)
+        if current_ratio is not None
+        else None
+    )
+    deviation = None
+    deviation_unavailable = False
+    if current_ratio is not None and rolling_center is not None:
+        try:
+            candidate = current_ratio / rolling_center - 1
+        except (OverflowError, ZeroDivisionError):
+            candidate = None
+        deviation = candidate if _is_finite_number(candidate) else None
+        deviation_unavailable = deviation is None
+    unavailable_fields = [
+        name
+        for name, original, sanitized in (
+            ("gold_close", current.gold_close, gold_close),
+            ("oil_close", current.oil_close, oil_close),
+            ("ratio", current.ratio, current_ratio),
+            ("rolling_center", rolling_center_raw, rolling_center),
+            ("full_period_reference.center", full_center_raw, full_center),
+        )
+        if original is not None and sanitized is None
+    ]
+    if deviation_unavailable:
+        unavailable_fields.append("deviation")
+    result = {
         "as_of": current.date.isoformat(),
-        "gold_close": current.gold_close,
-        "oil_close": current.oil_close,
-        "ratio": current.ratio,
+        "gold_close": gold_close,
+        "oil_close": oil_close,
+        "ratio": current_ratio,
         "ratio_unit": "barrels_of_oil_per_troy_ounce_of_gold",
         "rolling_window": "5y",
         "rolling_observation_count": len(rolling),
         "rolling_center": rolling_center,
-        "deviation": (
-            current.ratio / rolling_center - 1 if rolling_center else None
-        ),
+        "deviation": deviation,
         "historical_percentile": rolling_percentile,
         "full_period_reference": {
-            "center": median(full),
-            "percentile": sum(value <= current.ratio for value in full) / len(full),
+            "center": full_center,
+            "percentile": full_percentile,
             "observation_count": len(full),
         },
     }
+    if unavailable_fields:
+        result.update(numeric_status=UNAVAILABLE_STATUS, reason=UNREPRESENTABLE_CURRENT_STATISTIC,
+                      unavailable_fields=unavailable_fields)
+    return result
