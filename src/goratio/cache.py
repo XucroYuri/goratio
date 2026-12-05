@@ -12,7 +12,7 @@ import tempfile
 from typing import Callable, Mapping, Optional, Tuple
 
 from .dataset import DataQualityError, prepare_market_data
-from .research import summarize_current
+from .research import UNAVAILABLE_STATUS, summarize_current
 from .providers import (
     PriceProvider,
     ProviderError,
@@ -255,7 +255,10 @@ class DataLoader:
             )
             if any(not (0 < point.ratio < math.inf) for point in data.history.points):
                 raise DataQualityError("金油比超出可表示范围")
-            json.dumps(summarize_current(data.history.points, data.selected.points), allow_nan=False)
+            current = summarize_current(data.history.points, data.selected.points)
+            if current.get("numeric_status") == UNAVAILABLE_STATUS:
+                raise DataQualityError("当前比值统计超出可表示范围")
+            json.dumps(current, allow_nan=False)
         except (DataQualityError, ValueError, ArithmeticError) as exc:
             raise ProviderError(f"{source_id} 返回的数据未通过校验：{exc}") from exc
         self.cache.write(raw, provenance="online")

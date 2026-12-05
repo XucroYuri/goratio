@@ -5,10 +5,15 @@ from typing import Mapping, Optional
 
 from .cache import LoadedData
 from .dataset import PreparedMarketData
-from .research import PROTOCOL_VERSION, summarize_current
+from .research import (
+    PROTOCOL_VERSION,
+    UNAVAILABLE_STATUS,
+    summarize_current,
+)
 
 
 RESULT_SCHEMA_VERSION = "goratio-result-v1"
+
 
 METHOD_LIMITATIONS = [
     "连续期货由数据服务商拼接，换月规则和历史修订可能造成跳跃",
@@ -52,6 +57,7 @@ def build_result(
         if research is not None
         else summarize_current(data.history.points, data.selected.points)
     )
+    current_unavailable = current.get("numeric_status") == UNAVAILABLE_STATUS
     gold_audit = asdict(data.gold.audit)
     oil_audit = asdict(data.oil.audit)
     quality = {
@@ -128,4 +134,6 @@ def build_result(
                 "risk_flags": research["risk_flags"],
             }
         )
+    if current_unavailable and "unrepresentable_numeric_result" not in result["risk_flags"]:
+        result["risk_flags"].append("unrepresentable_numeric_result")
     return result

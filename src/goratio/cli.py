@@ -13,6 +13,7 @@ from typing import Optional, Sequence, TextIO
 
 from . import __version__
 from .agent import render_skill, serve as mcp_serve
+from .attribution import DASHBOARD_POINT_LIMIT, build_attribution
 from .backtest import run_episode_cost_backtest
 from .cache import (
     CacheError,
@@ -54,7 +55,7 @@ from .protocol_v2 import (
 )
 from .providers import ProviderError, RawMarketData
 from .reporting import build_result
-from .research import compare_source_results, run_research
+from .research import UNAVAILABLE_STATUS, compare_source_results, run_research
 from .stress import tail_stress_report
 from .tradability import build_tradability_report
 from .web import render_dashboard_html, serve_dashboard
@@ -307,20 +308,29 @@ def _risk_text(flags) -> str:
     return "、".join(status_label(flag) for flag in flags) or "无"
 
 
+def _gate_text(value) -> str:
+    return "通过" if value is True else "未通过" if value is False else "无法评估"
+
+
 def _render_text(result, command: str, loaded: LoadedData) -> str:
     ratio = result["ratio"]
     quality = result["data_quality"]
+    unavailable = set(ratio.get("unavailable_fields", ()))
+    def number(field, digits=4):
+        return "无法评估（数值超限）" if field in unavailable else _format_number(ratio[field], digits)
+    def percent(field):
+        return "无法评估（数值超限）" if field in unavailable else _format_percent(ratio[field])
     lines = _market_context(result, loaded) + [
         f"标的：{result['instruments']['gold']['contract']} / {result['instruments']['oil']['contract']}",
         (
-            f"最新收盘：黄金 {_format_number(ratio['gold_close'], 2)}，"
-            f"原油 {_format_number(ratio['oil_close'], 2)}，"
-            f"金油比 {_format_number(ratio['ratio'])}"
+            f"最新收盘：黄金 {number('gold_close', 2)}，"
+            f"原油 {number('oil_close', 2)}，"
+            f"金油比 {number('ratio')}"
         ),
         (
-            f"5 年滚动中枢：{_format_number(ratio['rolling_center'])}；"
-            f"偏离度：{_format_percent(ratio['deviation'])}；"
-            f"历史分位：{_format_percent(ratio['historical_percentile'])}"
+            f"5 年滚动中枢：{number('rolling_center')}；"
+            f"偏离度：{percent('deviation')}；"
+            f"历史分位：{percent('historical_percentile')}"
         ),
     ]
     if command == "analyze":
@@ -397,7 +407,11 @@ def _attach_cached_replication(
     ]
     if "cross_source_replication_not_assessed" in flags:
         flags.remove("cross_source_replication_not_assessed")
-    if comparison["status"] != "supported":
+    if comparison["status"] == UNAVAILABLE_STATUS:
+        flags.append("cross_source_replication_unavailable")
+        if "unrepresentable_numeric_result" not in flags:
+            flags.append("unrepresentable_numeric_result")
+    elif comparison["status"] != "supported":
         flags.append("cross_source_replication_not_reproduced")
     if cached.stale:
         flags.append("secondary_source_cache_stale")
@@ -419,18 +433,25 @@ def _prepare_prices(loaded: LoadedData, period: str, completed_before: date) -> 
     )
 
 
-def _load_prices(args, loader: DataLoader, completed_before: date, stderr: TextIO):
+def _load_source(args, loader: DataLoader, stderr: TextIO) -> LoadedData:
     if not args.cache_only:
         _progress(stderr, f"正在获取 {args.source} 的黄金与原油日线…")
-    loaded = loader.load(args.source, timeout=args.timeout, cache_only=args.cache_only)
+    return loader.load(args.source, timeout=args.timeout, cache_only=args.cache_only)
+
+
+def _prepare_source(args, loaded: LoadedData, completed_before: date) -> PreparedMarketData:
     try:
-        prepared = _prepare_prices(loaded, args.period, completed_before)
+        return _prepare_prices(loaded, args.period, completed_before)
     except DataQualityError as exc:
         raise DataQualityError(
             f"{args.source} {exc}。请检查来源快照，或运行 "
             f"goratio update --source {args.source} --import-csv prices.csv 导入自有数据"
         ) from exc
-    return loaded, prepared
+
+
+def _load_prices(args, loader: DataLoader, completed_before: date, stderr: TextIO):
+    loaded = _load_source(args, loader, stderr)
+    return loaded, _prepare_source(args, loaded, completed_before)
 
 
 def _loaded_user_csv(raw: RawMarketData) -> LoadedData:
@@ -462,6 +483,8 @@ def _run_update(args, loader: DataLoader, completed_before: date, stdout: TextIO
         if importing and any(not (0 < point.ratio < math.inf) for point in prepared.history.points):
             raise DataQualityError("金油比超出可表示范围")
         result = build_result(loaded, prepared)
+        if importing and result["ratio"].get("numeric_status") == UNAVAILABLE_STATUS:
+            raise DataQualityError("当前比值统计超出可表示范围")
         result["operation"] = "cache_updated"
         json_output = _json_text(result)
     except (DataQualityError, ValueError) as exc:
@@ -551,12 +574,52 @@ def _write_export(path: Path, html: str, *, force: bool) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def _dashboard_series(raw: RawMarketData, prepared: PreparedMarketData) -> dict:
+    """Build the chart and attribution from the same observations and known gaps."""
+    points = prepared.selected.points[-DASHBOARD_POINT_LIMIT:]
+    first, last = points[0].date, points[-1].date
+    break_dates = set()
+    for records, validated in (
+        (raw.gold_records, prepared.gold),
+        (raw.oil_records, prepared.oil),
+    ):
+        # Validation already resolved duplicates for each instrument independently.
+        valid_days = {point.date for point in validated.points}
+        for record in records:
+            try:
+                day = date.fromisoformat(str(record.get("date")))
+            except ValueError:
+                continue
+            if first < day < last and day not in valid_days:
+                break_dates.add(day)
+    return {
+        "series": [
+            {"date": point.date.isoformat(),
+             "ratio": point.ratio if 0 < point.ratio < math.inf else None}
+            for point in points
+        ],
+        "series_break_dates": [day.isoformat() for day in sorted(break_dates)],
+        "attribution": build_attribution(points, break_dates),
+    }
+
+
 def _dashboard_payload_factory(args, loader: DataLoader, today, stderr: TextIO):
     previous = None
+    prepared_for = None
+    prepared = None
+    series = None
 
     def load_payload():
-        nonlocal previous
-        loaded, prepared = _load_prices(args, loader, today(), stderr)
+        nonlocal previous, prepared_for, prepared, series
+        completed_before = today()
+        loaded = _load_source(args, loader, stderr)
+        # CacheStore still verifies the current file on every request. Only
+        # reuse audited observations for that verified snapshot and cutoff.
+        key = (loaded.snapshot_sha256, completed_before, loaded.provenance, loaded.cache_stale)
+        if key != prepared_for:
+            refreshed = _prepare_source(args, loaded, completed_before)
+            series = _dashboard_series(loaded.raw, refreshed)
+            prepared, prepared_for = refreshed, key
         market = build_result(loaded, prepared)
         history = prepared.history.points
         if previous is None or history != previous[0]:
@@ -567,10 +630,7 @@ def _dashboard_payload_factory(args, loader: DataLoader, today, stderr: TextIO):
             "source_id": prepared.source.source_id,
             **_market_metadata(market),
             "ratio": market["ratio"],
-            "series": [
-                {"date": point.date.isoformat(), "ratio": point.ratio}
-                for point in prepared.selected.points[-252:]
-            ],
+            **series,
             "factor": factor,
             "evidence": overview["formal"]["evidence"],
             "overview": overview,
@@ -940,9 +1000,9 @@ def main(
                     f"期限：{args.horizon} 共同交易日；执行价格：{'T+1 收盘' if args.t1_close else '信号日收盘'}\n"
                     f"每笔扣除往返成本 {args.cost_bps:g} 基点与换月成本 {args.roll_cost_bps:g} 基点\n"
                     f"交易数：{report['trade_count']}；平均净收益："
-                    f"{_format_percent(report['metrics']['mean_net_return'])}\n"
-                    f"风险门槛：最小交易数{'通过' if report['risk_gates']['minimum_trade_count_passed'] else '未通过'}，"
-                    f"成本后正收益{'通过' if report['risk_gates']['cost_adjusted_positive_passed'] else '未通过'}\n"
+                    f"{'无法评估（数值超限）' if report.get('numeric_status') == UNAVAILABLE_STATUS else _format_percent(report['metrics']['mean_net_return'])}\n"
+                    f"风险门槛：最小交易数{_gate_text(report['risk_gates']['minimum_trade_count_passed'])}，"
+                    f"成本后正收益{_gate_text(report['risk_gates']['cost_adjusted_positive_passed'])}\n"
                     f"风险标记：{_risk_text(report['risk_flags'])}\n"
                     f"说明：诊断回测，非冻结协议证据；不构成投资建议\n"
                 )
@@ -1048,7 +1108,10 @@ def main(
         ProviderError,
         ValueError,
     ) as exc:
-        stderr.write(f"错误：{exc}\n")
+        if isinstance(exc, ValueError) and "Out of range float values" in str(exc):
+            stderr.write("错误：研究计算超出数值范围，未形成结论。请核对输入价格。\n")
+        else:
+            stderr.write(f"错误：{exc}\n")
         return 2
 
 

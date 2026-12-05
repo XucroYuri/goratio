@@ -1,11 +1,12 @@
 """Render the report shared by the local export and the live worksheet."""
 
 from collections.abc import Mapping
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
+from decimal import Decimal
 from html import escape
 from itertools import groupby
-from math import isfinite
 
+from .dashboard_plot import day as _day, months_before, number as _number, plot_model, positive, ratio_text, render_plot
 from .labels import status_label
 
 
@@ -55,38 +56,30 @@ def _text(value, missing="未提供"):
 
 
 def _label(value, missing="未提供"):
+    if value == "unknown":
+        return "未知（unknown）"
     return _text(status_label(value), missing) if isinstance(value, str) and value else _text(value, missing)
 
 
-def _number(value):
-    if not isinstance(value, (int, float, str)) or isinstance(value, bool):
-        return None
-    try:
-        parsed = float(value)
-    except (ValueError, OverflowError):
-        return None
-    return parsed if isfinite(parsed) else None
-
-
-def _ratio_number(value):
+def _percent(value, digits=1, signed=False):
     number = _number(value)
-    return number if number is not None and number > 0 else None
+    if number is None:
+        return "未提供"
+    # Multiplying a large, finite float by 100 can overflow even for display.
+    percent = Decimal(str(number)) * 100
+    sign = "+" if signed else ""
+    spec = f"{sign}.{digits}f" if abs(percent) < 10**10 else f"{sign}.5E"
+    return (format(percent, spec) + "%").replace("-", "−")
 
 
-def _ratio_text(number):
-    return f"{number:.2f}" if 0.01 <= number < 1e7 else f"{number:.4g}"
-
-
-def _percent(value):
-    number = _number(value)
-    return f"{number:.1%}" if number is not None else "—"
-
-
-def _day(value):
-    try:
-        return date.fromisoformat(str(value))
-    except ValueError:
-        return None
+def _close(value):
+    value = positive(value)
+    if value is None:
+        return "未提供"
+    if not 1e-6 <= value < 1e10:
+        return str(value)
+    price = Decimal(str(value))
+    return format(price, f",.{max(2, -price.as_tuple().exponent)}f")
 
 
 def _date_html(value):
@@ -114,188 +107,72 @@ def _row(label, value):
 
 
 def _latest_value(value):
-    number = _ratio_number(value)
+    number = positive(value)
     if number is None:
         return '<span class="ratio-missing">暂无有效比值</span>'
-    return f'<data value="{number}">{_ratio_text(number)}</data>'
+    return f'<data value="{number}">{ratio_text(number)}</data>'
 
 
-def _observations(series):
-    """Keep known dates with missing prices so the plot can break at them."""
-    by_day = {}
-    breaks = set()
-    previous = None
-    undated_gap = False
-    for point in _sequence(series):
-        row = _mapping(point)
-        day = _day(row.get("date"))
-        if day is None:
-            undated_gap = True
-            continue
-        if undated_gap and previous is not None:
-            breaks.add(max(previous, day))
-        undated_gap = False
-        previous = day
-        value = _ratio_number(row.get("ratio"))
-        if day in by_day and by_day[day] != value:
-            value = None
-        by_day[day] = value
-    return sorted(by_day.items()), breaks
+def _origin(payload):
+    source = _mapping(payload.get("source"))
+    quality = _mapping(payload.get("data_quality"))
+    cache = _mapping(quality.get("cache"))
+    stale = (cache.get("stale") is True or quality.get("status") == "stale_cache"
+             or "stale_cache" in _sequence(payload.get("risk_flags")))
+    cached = source.get("provenance") == "cache" or cache.get("used") is True or stale
+    provenance = source.get("provenance") or ("cache" if cached else None)
+    csv_origin = str(cache.get("origin") if cached else provenance)
+    name = _CSV_SOURCES.get(csv_origin) or source.get("name") or source.get("id") or payload.get("source_id")
+    origin = _text(_PROVENANCE.get(str(provenance), provenance))
+    return _text(name), origin, cached, stale, csv_origin
 
 
-def _source_rows(payload, ratio, source, cache, stale, csv_origin):
-    source_id = source.get("id") or payload.get("source_id")
-    as_of = ratio.get("as_of") or payload.get("as_of")
-    provenance = source.get("provenance")
-    if not provenance and (cache.get("used") is True or stale):
-        provenance = "cache"
-    provenance_text = _text(_PROVENANCE.get(str(provenance), provenance))
-    tone = " is-caution" if stale else ""
-    if stale:
-        provenance_text += "（已陈旧）"
-    source_name = _CSV_SOURCES.get(csv_origin) or source.get("name") or source_id
-    rows = [
-        _row("数据截至", _date_html(as_of)),
-        _row("来源", _text(source_name)),
-        _row("获取方式", f'<span class="provenance{tone}">{provenance_text}</span>'),
-    ]
+def render_stamp(payload):
+    payload = _mapping(payload)
+    if not payload:
+        return '<div class="stamp" data-update="stamp"><span>等待读取研究数据</span></div>'
+    as_of = _mapping(payload.get("ratio")).get("as_of") or payload.get("as_of")
+    name = _origin(payload)[0]
+    return f'<div class="stamp" data-update="stamp"><span>{name}</span><span>数据截至 {_date_html(as_of)}</span></div>'
+
+
+def _study_sample(payload):
     period = _sequence(payload.get("actual_period"))
+    parts = []
+    if len(period) == 2 and all(period):
+        parts.append(f"{_date_html(period[0])} 至 {_date_html(period[1])}")
     count = payload.get("observation_count")
-    coverage = []
-    if len(period) == 2 and period[0] and period[1]:
-        first, last = period
-        coverage.append(_date_html(first) if first == last else f"{_date_html(first)} 至 {_date_html(last)}")
-    if count is not None:
-        coverage.append(f"{_text(count)} 个共同交易日")
-    if coverage:
-        coverage_html = "".join(f"<span>{part}</span>" for part in coverage)
-        rows.append(_row("研究样本", coverage_html))
-    return "".join(rows)
-
-
-def _chart_segments(observations, breaks, x, y):
-    segments = [[]]
-    for day, value in observations:
-        if (day in breaks or value is None) and segments[-1]:
-            segments.append([])
-        if value is not None:
-            segments[-1].append(f"{x(day):.2f},{y(value):.2f}")
-
-    lines = []
-    for segment in segments:
-        if len(segment) == 1:
-            # The round cap makes an isolated sample a dot of constant screen size.
-            lines.append(f'<path class="chart-dot" d="M {segment[0]} h 0"/>')
-        elif segment:
-            lines.append(f'<polyline class="chart-line" points="{" ".join(segment)}"/>')
-    return "".join(lines)
-
-
-def _axis_values(low, high):
-    if low == high:
-        return [(low, f"{low:.6g}")]
-    ticks = sorted({low, high, *(low + (high - low) * fraction for fraction in (0.25, 0.5, 0.75))})
-    for precision in (4, 6, 10, 17):
-        labels = [f"{value:.{precision}g}" for value in ticks]
-        if len(set(labels)) == len(ticks):
-            break
-    return list(zip(ticks, labels))
-
-
-def _render_chart(observations, valid, breaks):
-    if not valid:
-        return '<p class="chart-empty">没有可绘制的有效金油比观测。</p>'
-
-    values = [value for _, value in valid]
-    low, high = min(values), max(values)
-    first, last = observations[0][0], observations[-1][0]
-    latest_day, latest_value = valid[-1]
-    days = (last - first).days
-    width, height = 600, 220
-
-    def x(day):
-        return width * (day - first).days / days if days else width / 2
-
-    def y(value):
-        # Keep the extremes clear of the plot edges, including the latest marker.
-        return 12 + (height - 24) * ((high - value) / (high - low) if high != low else 0.5)
-
-    gridlines = []
-    scale = []
-    for value, label in _axis_values(low, high):
-        position = y(value)
-        gridlines.append(f'<path d="M 0 {position:.2f} H {width}"/>')
-        scale.append(f'<span style="--y:{position / height:.3%}">{label}</span>')
-
-    if days == 0:
-        time_marks = [(first, "center")]
-    else:
-        time_marks = [(first, "start"), (last, "end")]
-        if days > 3:
-            time_marks.insert(1, (first + timedelta(days=days // 2), "middle"))
-    dates = "".join(
-        f'<span class="chart-date-{placement}" style="--x:{x(day) / width:.3%}">{_date_html(day)}</span>'
-        for day, placement in time_marks
-    )
-    if len(valid) == 1:
-        summary = f"仅有一个有效观测日。{_date_html(latest_day)}，金油比 {_ratio_text(latest_value)}。"
-    else:
-        first_day, first_value = valid[0]
-        summary = (
-            f"{len(valid)} 个有效观测日。首个观测值 {_ratio_text(first_value)}（{_date_html(first_day)}），"
-            f"末次观测值 {_ratio_text(latest_value)}（{_date_html(latest_day)}）。"
-            f"最小值 {_ratio_text(low)}，最大值 {_ratio_text(high)}。"
-        )
-    note = "日期间距按日历计算。"
-    if breaks or len(valid) != len(observations):
-        note += "折线在缺失或无效记录处断开。"
-    return f"""
-    <figure class="chart-figure">
-      <div class="chart-frame" role="img" aria-label="金油比按日历日期的走势" aria-describedby="chart-summary">
-        <div class="chart-unit">桶／金衡盎司</div>
-        <div class="chart-scale">{''.join(scale)}</div>
-        <div class="chart-plot">
-          <svg class="chart-svg" viewBox="0 0 {width} {height}" preserveAspectRatio="none" aria-hidden="true" focusable="false">
-            <g class="chart-gridlines">{''.join(gridlines)}</g>
-            {_chart_segments(observations, breaks, x, y)}
-          </svg>
-          <span class="chart-latest" style="--x:{x(latest_day) / width:.3%};--y:{y(latest_value) / height:.3%}"></span>
-        </div>
-        <div class="chart-dates">{dates}</div>
-      </div>
-      <figcaption id="chart-summary" class="chart-summary">{summary} {note}</figcaption>
-    </figure>"""
+    if type(count) is int and count >= 0:
+        parts.append(f"{count:,} 个共同交易日")
+    return "，".join(parts) or "未提供"
 
 
 def _verdict(value):
     tone = ""
     if value == "supported":
         tone = " is-supported"
-    elif value == "insufficient_data":
+    elif value in ("insufficient_data", "unavailable"):
         tone = " is-caution"
     return f'<strong class="verdict-value{tone}">{_label(value, "未评估")}</strong>'
 
 
-def _horizon_rows(evidence, overview):
+def _horizon_rows(evidence, overview, formal):
     horizons = _mapping(evidence.get("horizons"))
-    fallback_status = _mapping(overview.get("horizon_status"))
-    if not horizons and not fallback_status:
-        return _row("分期限证据", "未评估")
-
+    fallback_status = {**_mapping(formal.get("horizon_status")), **_mapping(overview.get("horizon_status"))}
+    horizons = {str(h): v for h, v in horizons.items()}
+    fallback_status = {str(h): v for h, v in fallback_status.items()}
+    standard = ["63", "126", "252"]
     rows = []
-    for horizon in sorted(horizons.keys() | fallback_status.keys(), key=lambda value: (len(str(value)), str(value))):
+    for horizon in [*standard, *sorted((horizons.keys() | fallback_status.keys()) - set(standard))]:
         report = _mapping(horizons.get(horizon))
-        label = str(horizon)
-        if label.isascii() and label.isdecimal():
-            label += " 个交易日"
-        title = _text(label)
         gates = _mapping(report.get("gates"))
-        count = gates.get("out_of_sample_episode_count")
-        minimum = gates.get("minimum_out_of_sample_episodes")
-        if type(count) is int and type(minimum) is int:
-            title += f'<span class="horizon-samples">样本外事件 {count} / {minimum}（门槛）</span>'
+        count, minimum = (gates.get(k) for k in ("out_of_sample_episode_count", "minimum_out_of_sample_episodes"))
+        count, minimum = (str(n) if type(n) is int and n >= 0 else "未提供" for n in (count, minimum))
         state = report.get("evidence_status") or fallback_status.get(horizon)
-        rows.append(_row(title, _label(state, "未评估")))
+        reason = report.get("numeric_reason") or gates.get("numeric_reason")
+        detail = f'<small>{_label(reason)}</small>' if state == "unavailable" and reason else ""
+        label = _text(horizon) + (" 个交易日" if horizon.isascii() and horizon.isdecimal() else "")
+        rows.append(f'''<div data-horizon="{_text(horizon)}"><dt>{label}<span class="counts" title="样本外事件 {count} / {minimum}（门槛）">{count} / {minimum} 次<span class="sr-only">（样本外独立事件实际数 / 最低要求）</span></span></dt><dd class="evidence-state">{_label(state, "未评估")}{detail}</dd></div>''')
     return "".join(rows)
 
 
@@ -341,22 +218,40 @@ def _factor_content(factor):
     return content
 
 
-def _basis_rows(payload, source, cache, cached, csv_origin):
+def _basis(payload, quality, csv_origin):
+    raw = payload.get("price_basis")
+    basis = _text(raw)
+    if csv_origin in _CSV_SOURCES:
+        note = "文件的实际价格口径由导入者确认"
+        basis = f"{basis}（约定口径，{note}）" if raw else note
+    alignment = _mapping(quality.get("alignment"))
+    method = alignment.get("method")
+    if method == "same_completed_trading_day_inner_join":
+        method = "仅配对同一已完成交易日的收盘价"
+    text = "黄金收盘价 ÷ 原油收盘价。"
+    if method:
+        text += _text(method) + "。"
+    if alignment.get("forward_fill") is False:
+        text += "缺值留空。"
+    return _row("价格口径", basis) + _row("计算方法", text)
+
+
+def _cache_rows(payload, cache, cached, stale, csv_origin):
+    source = _mapping(payload.get("source"))
     requested = payload.get("requested_period")
-    is_csv = csv_origin in _CSV_SOURCES
-    raw_basis = payload.get("price_basis")
-    basis = _text(raw_basis)
-    if is_csv:
-        file_basis = "文件的实际价格口径由导入者确认"
-        basis = f"{basis}（约定口径，{file_basis}）" if raw_basis else file_basis
-    id_label = "缓存槽" if is_csv and cached else "来源标识"
     rows = [
-        _row(id_label, _text(source.get("id") or payload.get("source_id"))),
-        _row("价格口径", basis),
+        _row("缓存槽" if cached and csv_origin in _CSV_SOURCES else "来源标识", _text(source.get("id") or payload.get("source_id"))),
         _row("请求周期", _text(_PERIODS.get(str(requested), requested))),
+        _row("实际研究样本", _study_sample(payload)),
     ]
     if cache.get("retrieved_at"):
         rows.append(_row("快照取得时间", _timestamp_html(cache["retrieved_at"])))
+    if cached:
+        state = "已陈旧" if stale else ("未超过陈旧阈值" if cache.get("stale") is False else "未提供")
+        threshold = _number(cache.get("stale_after_hours"))
+        if threshold is not None:
+            state += f"（阈值 {threshold:g} 小时）"
+        rows.append(_row("缓存状态", state))
     age = _number(cache.get("age_hours"))
     if cached and age is not None:
         rows.append(_row("缓存时长", f"{age:.1f} 小时"))
@@ -401,9 +296,9 @@ def _history_rows(valid):
     if not valid:
         return '<p>暂无有效观测值。</p>'
     months = []
-    for month, points in groupby(reversed(valid), key=lambda point: point[0].isoformat()[:7]):
+    for month, points in groupby(reversed(valid), key=lambda point: point["date"][:7]):
         rows = ''.join(
-            f'<tr><th scope="row">{_date_html(day)}</th><td>{value}</td></tr>' for day, value in points
+            f'<tr><th scope="row">{_date_html(p["date"])}</th><td>{p["value"]}</td></tr>' for p in points
         )
         label = f'{month[:4]} 年 {int(month[5:])} 月'
         expanded = ' open' if not months else ''
@@ -425,28 +320,18 @@ def _audit_table(quality):
     )
     return f"""
     <table class="audit-table">
-      <caption>价格校验记录数</caption>
+      <caption>价格校验记录数（条）</caption>
       <thead><tr><th scope="col">项目</th><th scope="col">黄金</th><th scope="col">原油</th></tr></thead>
       <tbody>{rows}</tbody>
     </table>"""
 
 
-def _method_content(payload, quality, evidence, formal):
-    protocol = evidence.get("protocol") or formal.get("protocol")
+def _audit_meta(payload, quality):
     meta = []
-    if protocol:
-        meta.append(_row("v2 协议", _text(protocol)))
     fingerprint = payload.get("snapshot_sha256")
     if fingerprint:
-        meta.append(_row("快照 SHA-256", f'<code class="snapshot-hash">{_text(fingerprint)}</code>'))
+        meta.append(_row("快照 SHA-256", f'<code>{_text(fingerprint)}</code>'))
     alignment = _mapping(quality.get("alignment"))
-    if alignment.get("method"):
-        method = alignment["method"]
-        if method == "same_completed_trading_day_inner_join":
-            method = "仅保留黄金和原油均有收盘价的已完成交易日"
-        meta.append(_row("交易日对齐", _text(method)))
-    if alignment.get("forward_fill") is False:
-        meta.append(_row("缺失值处理", "保留空缺"))
     for label, key in (("黄金未对齐", "gold_unmatched"), ("原油未对齐", "oil_unmatched")):
         if alignment.get(key) is not None:
             meta.append(_row(label, f"{_text(alignment[key])} 条"))
@@ -456,89 +341,153 @@ def _method_content(payload, quality, evidence, formal):
         minimum = _text(quality["minimum_evidence_observations"])
         span = _text(quality["minimum_evidence_span_days"])
         meta.append(_row("证据样本门槛", f"至少 {minimum} 个共同交易日，跨度至少 {span} 个日历日"))
+    return "".join(meta)
 
-    metadata = f'<dl class="method-readings">{"".join(meta)}</dl>' if meta else ""
-    limits = "".join(f"<li>{_text(limit)}</li>" for limit in _sequence(payload.get("method_limitations")) if limit)
-    caveats = f'<h3>方法限制</h3><ul class="method-limits">{limits}</ul>' if limits else ""
-    return f"""
-    {metadata}
-    {_audit_table(quality)}
-    <p>v2 组合证据按往返成本计算净收益。诊断回测按 T+1 收盘执行，另按配置计入换月成本。</p>
-    {caveats}"""
+
+def _quality_summary(quality, stale):
+    status = quality.get("status")
+    labels = {"degraded": "数据质量需核查", "good": "数据质量良好"}
+    title = labels.get(str(status), "数据质量 · " + _label(status))
+    counts = [_mapping(quality.get(key)).get("outlier_candidates") for key in ("gold_audit", "oil_audit")]
+    flagged = any(type(n) is int and n > 0 for n in counts)
+    tone = ' is-caution' if stale or str(status) in _DATA_ISSUES or flagged else ''
+    if stale and status != "stale_cache":
+        title += " · 缓存陈旧"
+    counts = [f"{n} 条" if type(n) is int and n >= 0 else "未提供" for n in counts]
+    return (f'<strong class="notice-heading{tone}">{title}</strong>'
+            f'<span class="audit-intro">疑似异常记录，黄金 {counts[0]}、原油 {counts[1]}。</span>')
+
+
+def _rolling(ratio, as_of):
+    count = ratio.get("rolling_observation_count")
+    known_count = type(count) is int and count >= 0
+    end = _day(as_of)
+    window = ratio.get("rolling_window")
+    ready = window == "5y" and end is not None and known_count and count >= 252
+    center = positive(ratio.get("rolling_center")) if ready else None
+    rank = _number(ratio.get("historical_percentile")) if ready else None
+    if rank is not None and not 0 <= rank <= 1:
+        rank = None
+    deviation = _number(ratio.get("deviation")) if ready else None
+    if window == "5y" and end:
+        coverage = f'{_date_html(months_before(end, 60))} 至 {_date_html(end)}'
+        if known_count:
+            coverage += f'，共 {count:,} 个共同交易日'
+    else:
+        coverage = '快照未提供可识别的五年窗口。'
+    rank_html = f'<div class="rank-reading"><span>最新比值的历史分位</span><b id="rank-value">{_percent(rank, 2)}</b></div>'
+    if rank is not None:
+        rank_html += f'''<div class="percent-scale" aria-hidden="true" style="--rank:{rank:.8%}"><div class="track"><i class="mid-tick"></i><i class="rank-mark"></i></div><div class="scale-labels"><span>0%</span><span>50%</span><span>100%</span></div></div>'''
+    stats = _row("5 年滚动中位数", f'<b id="median-value">{ratio_text(center) if center is not None else "未提供"}</b><small>桶 / 金衡盎司</small>')
+    stats += _row("相对中位数偏离", f'<b id="deviation-value">{_percent(deviation, 2, signed=True)}</b>')
+    if window == '5y' and known_count and count < 252:
+        coverage += '。窗口内不足 252 个共同交易日，滚动统计不可用。'
+    return center, coverage, rank_html, stats
+
+
+def _attribution_window(months, window):
+    count = window.get('count')
+    hidden = '' if months == 12 else ' hidden'
+    opening = f'<div data-factor-months="{months}"{hidden}>'
+    if type(count) is not int or count < 0:
+        return opening + '<p>当前快照未提供配对价格变化。</p></div>'
+    rows = []
+    for key, title in (("gold", "黄金收盘价"), ("oil", "原油收盘价")):
+        item = _mapping(_mapping(window.get('factors')).get(key))
+        r = _number(item.get('r'))
+        if r is None or not -1 <= r <= 1:
+            correlation = {'insufficient_samples': '不足 3 组', 'constant_target': '比值变化无方差',
+                           'constant_factor': '价格变化无方差'}.get(item.get('r_reason'), '无法估计')
+            scale = ''
+        else:
+            correlation = f'{r:+.3f}'
+            scale = (f'<span class="correlation-track" aria-hidden="true">'
+                     f'<i style="left:{50 + min(r, 0) * 50:.3f}%;width:{abs(r) * 50:.3f}%"></i></span>')
+        contribution = _number(item.get('contribution'))
+        change = '未提供' if contribution is None else f'{contribution:+.3f}'
+        rows.append(f'<tr><th scope="row">{title}</th><td>{correlation}{scale}</td><td>{change}</td></tr>')
+    total = _number(window.get('total'))
+    period = ''
+    if window.get('previous_date') and window.get('as_of'):
+        period = f"{_date_html(window['previous_date'])} 至 {_date_html(window['as_of'])}"
+    missing = {'no_observations': '没有配对观测', 'no_previous_observation': '缺少前一个配对日',
+               'known_gap': '期间存在价格缺口', 'invalid_prices': '价格无效'}
+    combined = missing.get(window.get('contribution_reason'), '未提供') if total is None else f'{total:+.3f} 对数百分点'
+    coverage = ''
+    if window.get('sample_start') and window.get('sample_end'):
+        coverage = f"<br>{_date_html(window['sample_start'])} 至 {_date_html(window['sample_end'])}"
+    return (opening + f'<p class="factor-scope">近 {months} 个日历月 · {count} 组配对变化{coverage}</p>'
+            '<table class="factor-table"><caption class="sr-only">金油比变动影响因子</caption>'
+            '<thead><tr><th scope="col">价格因子</th><th scope="col">区间相关系数 r</th>'
+            '<th scope="col">末次贡献<br>（对数百分点）</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table><p class="factor-total">'
+            f'{period} 金油比变动 <strong>{combined}</strong></p></div>')
 
 
 def render_report(payload: Mapping | None) -> str:
-    """Return persistent report markup with replaceable, non-nested data slots."""
+    """Render the complete static worksheet. Interactive controls live outside data slots."""
     payload = _mapping(payload)
     ratio = _mapping(payload.get("ratio"))
-    source = _mapping(payload.get("source"))
     quality = _mapping(payload.get("data_quality"))
     cache = _mapping(quality.get("cache"))
     flags = _sequence(payload.get("risk_flags"))
-    stale = cache.get("stale") is True or quality.get("status") == "stale_cache" or "stale_cache" in flags
-    cached = source.get("provenance") == "cache" or cache.get("used") is True or stale
-    csv_origin = str(cache.get("origin") if cached else source.get("provenance"))
-    evidence = _mapping(payload.get("evidence"))
+    name, provenance, cached, stale, csv_origin = _origin(payload)
+    as_of = ratio.get("as_of") or payload.get("as_of")
+    observation = _row("数据来源", f'<strong>{name}</strong><br><small>{provenance}{"（已陈旧）" if stale else ""}</small>')
+    observation += _row("最后配对日期", _date_html(as_of))
     v2 = _mapping(payload.get("overview"))
-    overview = _mapping(v2.get("overview"))
-    formal = _mapping(v2.get("formal"))
-    observations, breaks = _observations(payload.get("series"))
-    valid = [(day, value) for day, value in observations if value is not None]
-    source_rows = _source_rows(payload, ratio, source, cache, stale, csv_origin)
-    chart = _render_chart(observations, valid, breaks)
-    basis = _basis_rows(payload, source, cache, cached, csv_origin)
-    risks = _risk_content(quality, flags, stale, cached, csv_origin)
-
-    return f"""
-    <div class="worksheet">
-      <section class="ratio-sheet" aria-labelledby="ratio-heading">
-        <div class="observation-head">
-          <div class="ratio-reading">
-            <h2 id="ratio-heading">最新金油比</h2>
-            <div class="ratio-value" data-update="ratio" data-motion>{_latest_value(ratio.get('ratio'))}</div>
-            <p class="ratio-unit">桶原油／金衡盎司黄金</p>
-          </div>
-          <dl class="observation" data-update="observation">{source_rows}</dl>
-        </div>
-        <section class="timeline" aria-labelledby="chart-heading">
-          <h3 id="chart-heading">近期走势</h3>
-          <div class="chart-content" data-update="chart" data-motion>{chart}</div>
-        </section>
-      </section>
-      <aside class="evidence-sheet" aria-labelledby="evidence-heading">
-        <div class="evidence-title">
-          <h2 id="evidence-heading">v2 组合证据</h2>
-          <span class="protocol-stage">预注册草案</span>
-        </div>
-        <dl class="verdict">
-          <div><dt>总体证据</dt><dd data-update="verdict" data-motion>{_verdict(overview.get('overall_status') or formal.get('overall_status'))}</dd></div>
-        </dl>
-        <dl class="horizons" data-update="horizons">{_horizon_rows(evidence, overview)}</dl>
-        <h3 class="acceptance-heading">冻结验收</h3>
-        <dl class="acceptance" data-update="acceptance">{_acceptance_rows(formal)}</dl>
-        <section class="factor-sheet" aria-labelledby="factors-heading">
-          <h3 id="factors-heading">当前因子</h3>
-          <div data-update="factors">{_factor_content(_mapping(payload.get('factor')))}</div>
-        </section>
-      </aside>
-    </div>
-    <div class="data-sheet">
-      <div class="data-grid">
-        <section class="basis-sheet" aria-labelledby="basis-heading">
-          <h2 id="basis-heading">数据口径</h2>
-          <dl class="basis" data-update="basis">{basis}</dl>
-        </section>
-        <section class="risk-sheet" aria-labelledby="risks-heading">
-          <h2 id="risks-heading">数据质量与风险</h2>
-          <div class="risks" data-update="risks">{risks}</div>
-        </section>
+    overview, formal = _mapping(v2.get("overview")), _mapping(v2.get("formal"))
+    evidence = _mapping(payload.get("evidence") or formal.get("evidence"))
+    protocol = evidence.get("protocol") or formal.get("protocol")
+    limits = "".join(f"<li>{_text(limit)}</li>" for limit in _sequence(payload.get("method_limitations")) if limit)
+    center, window, rank, stats = _rolling(ratio, as_of)
+    plot = plot_model(payload.get("series"), payload.get("series_break_dates"), as_of, center)
+    windows = _mapping(_mapping(payload.get('attribution')).get('windows'))
+    attribution = ''.join(_attribution_window(m, _mapping(windows.get(str(m)))) for m in (3, 6, 12))
+    return f'''
+    <section class="hero" aria-labelledby="title">
+      <div class="hero-copy"><h1 id="title">黄金与原油的历史比值</h1><p>一金衡盎司黄金的价格，相当于多少桶原油？</p></div>
+      <div class="equation" role="group" aria-label="同一交易日的黄金与原油收盘价及比值">
+        <div class="latest"><span class="latest-label" id="ratio-heading">最新金油比</span>
+          <strong id="latest-ratio" data-update="ratio" data-motion>{_latest_value(ratio.get('ratio'))}</strong><span class="latest-unit">桶原油 / 金衡盎司黄金</span></div>
+        <span class="equals" aria-hidden="true">=</span><dl class="fraction">
+          <div class="price-row"><dt>黄金收盘价</dt><dd><strong id="gold-close" data-update="gold">{_close(ratio.get('gold_close'))}</strong><small>美元 / 金衡盎司</small></dd></div>
+          <div class="price-row"><dt>原油收盘价</dt><dd><strong id="oil-close" data-update="oil">{_close(ratio.get('oil_close'))}</strong><small>美元 / 桶</small></dd></div></dl>
       </div>
-      <details class="worksheet-details" id="method-details">
-        <summary>数据审计与方法限制</summary>
-        <div class="method-body" data-update="method">{_method_content(payload, quality, evidence, formal)}</div>
+    </section>
+    <section class="plate" aria-labelledby="plot-title"><div class="figure-layout">{render_plot(plot)}
+      <aside class="source-rail" aria-labelledby="source-title"><h3 id="source-title">来源与口径</h3>
+        <dl class="source-entries" data-update="observation">{observation}</dl>
+        <dl class="source-entries" data-update="basis">{_basis(payload, quality, csv_origin)}</dl></aside></div>
+      <details class="quality worksheet-details" id="quality-audit"><summary class="quality-summary">
+        <span class="quality-reading" data-update="quality">{_quality_summary(quality, stale)}</span><span class="disclosure-action">质量审计</span></summary>
+        <div class="audit-panel"><div data-update="audit">{_audit_table(quality) or '<p>快照未提供价格校验记录。</p>'}</div>
+          <div class="audit-info"><h3>研究样本与缓存</h3><dl class="details-list" data-update="cache">{_cache_rows(payload, cache, cached, stale, csv_origin)}</dl>
+            <dl class="details-list" data-update="method">{_audit_meta(payload, quality)}</dl><h3>数据质量与风险</h3>
+            <div data-update="risks">{_risk_content(quality, flags, stale, cached, csv_origin)}</div></div></div>
       </details>
-      <details class="worksheet-details" id="history-details">
-        <summary>近期逐日比值（最多 252 个共同交易日）</summary>
-        <div class="history-body" data-update="history">{_history_rows(valid)}</div>
-      </details>
-    </div>"""
+    </section>
+    <section class="attribution" aria-labelledby="factor-title">
+      <h2 id="factor-title">影响因子分析</h2>
+      <p class="factor-equation factor-formula" aria-label="金油比的对数变化等于黄金的对数变化减去原油的对数变化">Δln(金油比) = Δln(黄金) − Δln(原油)</p>
+      <div data-update="attribution">{attribution}</div>
+      <p class="factor-note">相关系数 r 的范围为 −1 至 +1，衡量两项价格各自与金油比变化的同步程度。末次贡献按上式分解最近一对收盘价，油价上涨对应负贡献。</p>
+    </section>
+    <section class="history" aria-labelledby="history-title"><div class="section-head"><h2 id="history-title">近 5 年的历史位置</h2><p data-update="window">{window}</p></div>
+      <div class="context-row"><div data-update="rank">{rank}</div><dl class="context-stats" data-update="rolling">{stats}</dl></div>
+      <p class="history-foot">分位表示窗口内金油比不高于最新值的观测占比，偏离按最新比值除以中位数后减一计算。</p></section>
+    <section class="research" aria-labelledby="research-title"><div class="research-copy">
+      <div class="status-title"><h2 id="research-title">分期限研究证据</h2><span class="draft">v2 预注册草案</span></div>
+      <p>研究样本 <span data-update="research-sample">{_study_sample(payload)}</span>。</p>
+      <p>每段低分位状态只计首次触发，按研究期限分别检验。</p>
+      <p>总体证据 <span data-update="verdict" data-motion>{_verdict(overview.get('overall_status') or formal.get('overall_status'))}</span></p></div>
+      <div class="research-data"><div class="evidence-columns" aria-hidden="true"><span>研究期限</span><span>证据状态</span><span>样本外事件<br>实际 / 最低要求</span></div>
+        <dl class="horizons" aria-label="各期限的证据状态与样本外独立事件数" data-update="horizons">{_horizon_rows(evidence, overview, formal)}</dl>
+        <details class="methods worksheet-details" id="method-details"><summary class="method-summary">研究方法与限制</summary>
+          <div class="method-panel"><h3>协议与冻结验收</h3><dl class="details-list" data-update="acceptance">{_row('v2 协议', _text(protocol))}{_acceptance_rows(formal)}</dl>
+            <h3>当前因子</h3><div data-update="factors">{_factor_content(_mapping(payload.get('factor')))}</div>
+            <h3>方法限制</h3><p>v2 组合证据按往返成本计算净收益。诊断回测按 T+1 收盘执行，另按配置计入换月成本。</p>
+            <ul data-update="limits">{limits}</ul></div></details>
+        <details class="methods worksheet-details" id="history-details"><summary class="method-summary">近期逐日比值（最多 252 个共同交易日）</summary>
+          <div class="history-body" data-update="history">{_history_rows(plot['points'])}</div></details>
+      </div></section>'''

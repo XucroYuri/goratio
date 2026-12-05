@@ -75,6 +75,23 @@ class ValidateSeriesTests(unittest.TestCase):
         self.assertEqual(len(result.points), len(closes))
         self.assertEqual(result.audit.outlier_candidates, 1)
 
+    def test_finite_positive_prices_with_extreme_changes_are_audited_without_overflow(self) -> None:
+        closes = [1e300, 1e-300, 1.0, 1e300, 1e-300]
+        result = validate_series(
+            "gold",
+            [{"date": f"2024-01-{index + 1:02d}", "close": value} for index, value in enumerate(closes)],
+            completed_before=date(2024, 2, 1),
+        )
+        self.assertEqual([point.close for point in result.points], closes)
+        self.assertEqual(result.audit.input_records, len(closes))
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                records = [
+                    {"date": f"2024-01-{i + 1:02d}", "close": value}
+                    for i, value in enumerate((closes[::-1] if reverse else closes))
+                ]
+                self.assertEqual(len(validate_series("oil", records, completed_before=date(2024, 2, 1)).points), 5)
+
     def test_period_uses_calendar_years_and_handles_leap_day(self) -> None:
         aligned = AlignedSeries(
             points=(

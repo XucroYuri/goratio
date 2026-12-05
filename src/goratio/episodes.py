@@ -7,18 +7,25 @@
 
 from dataclasses import asdict, dataclass
 from datetime import date
+import math
 from statistics import median
-from typing import Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 from .data import AlignedPoint
-from .research import ForwardEvent, build_forward_events
+from .research import (
+    UNAVAILABLE_STATUS,
+    UNREPRESENTABLE_FORWARD_RETURN,
+    UNREPRESENTABLE_RETURN_STATISTIC,
+    ForwardEvent,
+    build_forward_events,
+)
 
 
 @dataclass(frozen=True)
 class Episode:
     date: date
     outcome_date: date
-    forward_return: float
+    forward_return: Optional[float]
     percentile: float
     history_count: int
     low_state_days: int
@@ -26,6 +33,84 @@ class Episode:
 
 def _mean(values: Sequence[float]) -> float:
     return sum(values) / len(values) if values else None
+
+
+def _is_finite_return(value) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except (TypeError, OverflowError):
+        return False
+
+
+def _return_summary(values: Sequence[Optional[float]]) -> dict:
+    unavailable_count = sum(not _is_finite_return(value) for value in values)
+    if unavailable_count:
+        return {
+            "sample_count": len(values),
+            "available_sample_count": len(values) - unavailable_count,
+            "unavailable_sample_count": unavailable_count,
+            "mean": None,
+            "median": None,
+            "positive_rate": None,
+            "status": UNAVAILABLE_STATUS,
+            "reason": UNREPRESENTABLE_FORWARD_RETURN,
+        }
+    try:
+        mean = _mean(values)
+        center = median(values) if values else None
+        positive_rate = (
+            sum(value > 0 for value in values) / len(values)
+            if values
+            else None
+        )
+    except (OverflowError, ZeroDivisionError):
+        return {
+            "sample_count": len(values),
+            "available_sample_count": len(values),
+            "unavailable_sample_count": 0,
+            "mean": None,
+            "median": None,
+            "positive_rate": None,
+            "status": UNAVAILABLE_STATUS,
+            "reason": UNREPRESENTABLE_RETURN_STATISTIC,
+        }
+    if any(
+        value is not None and not _is_finite_return(value)
+        for value in (mean, center, positive_rate)
+    ):
+        return {
+            "sample_count": len(values),
+            "available_sample_count": len(values),
+            "unavailable_sample_count": 0,
+            "mean": None,
+            "median": None,
+            "positive_rate": None,
+            "status": UNAVAILABLE_STATUS,
+            "reason": UNREPRESENTABLE_RETURN_STATISTIC,
+        }
+    return {
+        "mean": mean,
+        "median": center,
+        "positive_rate": positive_rate,
+    }
+
+
+def _episode_record(episode: Episode) -> dict:
+    record = {
+        **asdict(episode),
+        "date": episode.date.isoformat(),
+        "outcome_date": episode.outcome_date.isoformat(),
+    }
+    if not _is_finite_return(episode.forward_return):
+        record.update(
+            {
+                "forward_return_status": UNAVAILABLE_STATUS,
+                "forward_return_unavailable_reason": UNREPRESENTABLE_FORWARD_RETURN,
+            }
+        )
+    return record
 
 
 def collapse_low_state_episodes(
@@ -101,7 +186,9 @@ def summarize_episode_research(
     episode_returns = [episode.forward_return for episode in episodes]
     daily_count = len(low_returns)
     episode_count = len(episodes)
-    return {
+    daily_summary = _return_summary(low_returns)
+    episode_summary = _return_summary(episode_returns)
+    result = {
         "method": "episode_low_state_forward_return_research",
         "horizon_trading_days": horizon,
         "low_state_threshold": 0.2,
@@ -110,34 +197,36 @@ def summarize_episode_research(
         "events_per_episode": (
             daily_count / episode_count if episode_count else None
         ),
-        "daily_low_state_returns": {
-            "mean": _mean(low_returns),
-            "median": median(low_returns) if low_returns else None,
-            "positive_rate": (
-                sum(value > 0 for value in low_returns) / len(low_returns)
-                if low_returns
-                else None
-            ),
-        },
-        "episode_returns": {
-            "mean": _mean(episode_returns),
-            "median": median(episode_returns) if episode_returns else None,
-            "positive_rate": (
-                sum(value > 0 for value in episode_returns)
-                / len(episode_returns)
-                if episode_returns
-                else None
-            ),
-        },
+        "daily_low_state_returns": daily_summary,
+        "episode_returns": episode_summary,
         "episodes": [
-            {
-                **asdict(episode),
-                "date": episode.date.isoformat(),
-                "outcome_date": episode.outcome_date.isoformat(),
-            }
+            _episode_record(episode)
             for episode in episodes
         ],
     }
+    reasons = {
+        summary.get("reason")
+        for summary in (daily_summary, episode_summary)
+        if summary.get("status") == UNAVAILABLE_STATUS
+    }
+    if reasons:
+        result.update(
+            {
+                "numeric_status": UNAVAILABLE_STATUS,
+                "numeric_reason": (
+                    UNREPRESENTABLE_RETURN_STATISTIC
+                    if UNREPRESENTABLE_RETURN_STATISTIC in reasons
+                    else UNREPRESENTABLE_FORWARD_RETURN
+                ),
+                "daily_low_state_unavailable_count": daily_summary.get(
+                    "unavailable_sample_count", 0
+                ),
+                "episode_unavailable_count": episode_summary.get(
+                    "unavailable_sample_count", 0
+                ),
+            }
+        )
+    return result
 
 
 def chronological_split_date(points: Sequence[AlignedPoint]) -> date:

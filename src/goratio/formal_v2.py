@@ -14,6 +14,7 @@ from .evidence_gates import (
     PROTOCOL_V2_ID,
     run_v2_evidence_bundle,
 )
+from .research import UNAVAILABLE_STATUS
 
 
 def generate_v2_formal_report(
@@ -32,7 +33,9 @@ def generate_v2_formal_report(
         horizon: result["evidence_status"]
         for horizon, result in bundle["horizons"].items()
     }
-    if all(status == "insufficient_data" for status in statuses.values()):
+    if any(status == UNAVAILABLE_STATUS for status in statuses.values()):
+        overall = UNAVAILABLE_STATUS
+    elif all(status == "insufficient_data" for status in statuses.values()):
         overall = "insufficient_data"
     elif any(status == "supported" for status in statuses.values()) and not any(
         status == "not_supported" for status in statuses.values()

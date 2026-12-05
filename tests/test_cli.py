@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from goratio import __version__
 from goratio.cache import CacheStore, DataLoader
-from goratio.cli import build_parser, main
+from goratio.cli import _attach_cached_replication, _gate_text, _prepare_source, build_parser, main
 from goratio.formal_v2 import generate_v2_overview
 from goratio.providers import RawMarketData, SINA_METADATA, YAHOO_METADATA
 
@@ -266,6 +266,53 @@ class CLITests(unittest.TestCase):
             self.assertEqual(loader.cache.path_for("cn_public").read_bytes(), original)
             self.assertIn("原缓存未改变", stderr.getvalue())
             self.assertEqual(stdout.getvalue(), "")
+
+    def test_unavailable_replication_and_gate_are_not_called_failures(self) -> None:
+        self.assertEqual([_gate_text(value) for value in (True, False, None)], ["通过", "未通过", "无法评估"])
+        raw = FixedProvider().fetch()
+        with tempfile.TemporaryDirectory() as directory:
+            cache = CacheStore(Path(directory))
+            cache.write(replace(raw, source=YAHOO_METADATA))
+            loader = self.make_loader(Path(directory) / "primary")
+            primary = loader.load("cn_public")
+            loader.cache = cache
+            research = {"replication": {}, "evidence_status": {}, "unpassed_hypotheses": [],
+                        "risk_flags": ["cross_source_replication_not_assessed"]}
+            with (patch("goratio.cli.run_research", return_value={}),
+                  patch("goratio.cli.compare_source_results", return_value={"status": "unavailable"})):
+                _attach_cached_replication(loader, primary, "5y", date(2025, 1, 1), research)
+        self.assertEqual(research["replication"]["cross_source_status"], "unavailable")
+        self.assertIn("cross_source_replication_unavailable", research["risk_flags"])
+        self.assertIn("unrepresentable_numeric_result", research["risk_flags"])
+        self.assertNotIn("cross_source_replication_not_reproduced", research["risk_flags"])
+
+    def test_legacy_cache_with_unrepresentable_ratio_still_reports_prices(self) -> None:
+        raw = FixedProvider().fetch()
+        broken = replace(raw, gold_records=(*raw.gold_records[:-1], {"date": "2024-01-02", "close": 1e300}),
+                         oil_records=(*raw.oil_records[:-1], {"date": "2024-01-02", "close": 1e-300}))
+        with tempfile.TemporaryDirectory() as directory:
+            cache = CacheStore(Path(directory))
+            path = cache.write(broken, provenance="user_csv")
+            original = path.read_bytes()
+            loader = DataLoader(cache=cache, providers={})
+            for command in (["now"], ["web", "export"]):
+                with self.subTest(command=command):
+                    output, errors = io.StringIO(), io.StringIO()
+                    code = main([*command, "--cache-only", "--json"], loader=loader,
+                                today=lambda: date(2025, 1, 1), stdout=output, stderr=errors)
+                    self.assertEqual(code, 0, errors.getvalue())
+                    result = json.loads(output.getvalue(), parse_constant=lambda value: self.fail(value))
+                    self.assertEqual(result["ratio"]["numeric_status"], "unavailable")
+                    self.assertIsNone(result["ratio"]["ratio"])
+                    self.assertEqual(result["ratio"]["gold_close"], 1e300)
+                    self.assertIn("unrepresentable_numeric_result", result["risk_flags"])
+                    if command[0] == "web":
+                        self.assertIsNone(result["series"][-1]["ratio"])
+            output, errors = io.StringIO(), io.StringIO()
+            self.assertEqual(main(["now", "--cache-only"], loader=loader, today=lambda: date(2025, 1, 1),
+                                  stdout=output, stderr=errors), 0)
+            self.assertIn("金油比 无法评估（数值超限）", output.getvalue())
+            self.assertEqual(path.read_bytes(), original)
 
     def test_analyze_does_not_use_imported_caches_as_independent_sources(self) -> None:
         raw = FixedProvider().fetch()
@@ -539,6 +586,39 @@ class CLITests(unittest.TestCase):
         self.assertEqual(report["actual_period"], ["2023-01-02", "2024-01-02"])
         self.assertIn("stale_cache", report["risk_flags"])
 
+    def test_web_export_preserves_prices_when_research_return_overflows(self) -> None:
+        from datetime import timedelta
+        start = date(2022, 1, 1)
+        records = tuple({"date": (start + timedelta(days=i)).isoformat(),
+                         "close": 1e-300 if i == 251 else 1e300 if i == 314 else 1.0}
+                        for i in range(400))
+        raw = RawMarketData(SINA_METADATA, records, records, datetime(2024, 1, 1, tzinfo=timezone.utc))
+        with tempfile.TemporaryDirectory() as directory:
+            cache = CacheStore(Path(directory))
+            cache.write(raw, provenance="user_csv")
+            output, errors = io.StringIO(), io.StringIO()
+            code = main(["web", "export", "--cache-only", "--json"],
+                        loader=DataLoader(cache=cache, providers={}), today=lambda: date(2025, 1, 1),
+                        stdout=output, stderr=errors)
+        self.assertEqual(code, 0, errors.getvalue())
+        result = json.loads(output.getvalue(), parse_constant=lambda value: self.fail(value))
+        self.assertEqual(result["ratio"]["ratio"], 1.0)
+        self.assertEqual(result["overview"]["overview"]["overall_status"], "unavailable")
+        horizons = result["evidence"]["horizons"]
+        self.assertEqual(horizons["63"]["evidence_status"], "unavailable")
+        self.assertEqual(horizons["126"]["evidence_status"], "insufficient_data")
+        self.assertEqual(horizons["252"]["evidence_status"], "insufficient_data")
+        self.assertEqual(horizons["63"]["numeric_reason"], "unrepresentable_forward_return")
+        with tempfile.TemporaryDirectory() as directory:
+            cache = CacheStore(Path(directory))
+            cache.write(raw, provenance="user_csv")
+            output, errors = io.StringIO(), io.StringIO()
+            code = main(["evidence", "--cache-only", "--json"],
+                        loader=DataLoader(cache=cache, providers={}), today=lambda: date(2025, 1, 1),
+                        stdout=output, stderr=errors)
+        self.assertEqual((code, errors.getvalue()), (0, ""))
+        self.assertEqual(json.loads(output.getvalue())["horizons"]["63"]["evidence_status"], "unavailable")
+
     def test_web_export_checks_path_before_loading_and_forces_only_on_request(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -658,15 +738,30 @@ class CLITests(unittest.TestCase):
                 self.assertIsNot(second["overview"], third["overview"])
                 self.assertEqual(third["ratio"]["ratio"], 25.0)
 
+                now_plus_hour = later.retrieved_at + timedelta(hours=1)
+                cache.clock = lambda: now_plus_hour
+                fourth = payload_factory()
+                self.assertIs(third["overview"], fourth["overview"])
+                self.assertEqual(fourth["data_quality"]["cache"]["age_hours"], 1)
+                self.assertEqual(third["data_quality"]["cache"]["age_hours"], 0)
+
+                cache.clock = lambda: now_plus_hour + timedelta(hours=72)
+                stale = payload_factory()
+                self.assertIs(fourth["overview"], stale["overview"])
+                self.assertTrue(stale["data_quality"]["cache"]["stale"])
+                self.assertIn("stale_cache", stale["risk_flags"])
+
             with (
                 patch("goratio.cli.serve_dashboard", side_effect=serve),
                 patch("goratio.cli.generate_v2_overview", wraps=generate_v2_overview) as overview,
+                patch("goratio.cli._prepare_source", wraps=_prepare_source) as prepare,
             ):
                 self.assertEqual(main(
                     ["web", "serve", "--cache-only"], loader=loader,
                     today=lambda: date(2024, 1, 4), stdout=io.StringIO(), stderr=io.StringIO(),
                 ), 0)
         self.assertEqual(overview.call_count, 2)
+        self.assertEqual(prepare.call_count, 4)
 
     def test_web_serve_reports_bound_loopback_and_exits_cleanly_on_ctrl_c(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()

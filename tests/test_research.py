@@ -1,3 +1,4 @@
+import json
 import unittest
 from datetime import date, timedelta
 from datetime import datetime, timezone
@@ -26,6 +27,33 @@ def point(day: date, ratio: float, gold: float = 2000.0) -> AlignedPoint:
         gold_close=gold,
         oil_close=gold / ratio,
         ratio=ratio,
+    )
+
+
+def _counterexample_raw() -> RawMarketData:
+    start = date(2023, 1, 1)
+    gold_records = []
+    oil_records = []
+    for index in range(400):
+        close = 1e-300 if index == 251 else 1e300 if index == 314 else 1.0
+        trading_date = (start + timedelta(days=index)).isoformat()
+        gold_records.append({"date": trading_date, "close": close})
+        oil_records.append({"date": trading_date, "close": close})
+    return RawMarketData(
+        source=SINA_METADATA,
+        gold_records=tuple(gold_records),
+        oil_records=tuple(oil_records),
+        retrieved_at=datetime(2024, 3, 1, tzinfo=timezone.utc),
+    )
+
+
+def _counterexample_prepared():
+    return prepare_market_data(
+        _counterexample_raw(),
+        period="10y",
+        completed_before=date(2024, 3, 1),
+        provenance="user_csv",
+        cache_stale=False,
     )
 
 
@@ -110,6 +138,41 @@ class EventConstructionTests(unittest.TestCase):
         self.assertAlmostEqual(first.forward_return, 353 / 351 - 1)
         self.assertEqual(first.history_count, 252)
 
+    def test_rolling_rank_matches_reference_across_boundaries_and_ties(self) -> None:
+        # Reference definition evaluates the entire inclusive five-year window.
+        start = date(2016, 2, 20)
+        for seed in range(4):
+            generator = random.Random(seed)
+            points = tuple(
+                point(start + timedelta(days=index), generator.choice((3.0, 3.0, 5.0, 9.0)), 2000.0 + index)
+                for index in range(2300)
+            )
+            for offset, horizon in ((0, 1), (700, 63), (1600, 126)):
+                selected = points[offset:]
+                actual = build_forward_events(points, selected, horizon=horizon)
+                expected_dates = []
+                for index in range(offset, len(points) - horizon):
+                    try:
+                        cutoff = points[index].date.replace(year=points[index].date.year - 5)
+                    except ValueError:
+                        cutoff = points[index].date.replace(year=points[index].date.year - 5, day=28)
+                    if sum(p.date >= cutoff for p in points[:index + 1]) >= 252:
+                        expected_dates.append(points[index].date)
+                self.assertEqual([event.date for event in actual], expected_dates)
+                for event in actual:
+                    index = (event.date - start).days
+                    try:
+                        cutoff = event.date.replace(year=event.date.year - 5)
+                    except ValueError:
+                        cutoff = event.date.replace(year=event.date.year - 5, day=28)
+                    window = [p.ratio for p in points[:index + 1] if p.date >= cutoff]
+                    expected = sum(value <= points[index].ratio for value in window) / len(window)
+                    self.assertEqual(event.percentile, expected)
+                    self.assertEqual(event.history_count, len(window))
+                    self.assertEqual(event.low_state, expected <= 0.2)
+                    self.assertEqual(event.outcome_date, points[index + horizon].date)
+                    self.assertEqual(event.forward_return, points[index + horizon].gold_close / points[index].gold_close - 1)
+
     def test_oos_evidence_uses_fixed_split_and_familywise_interval(self) -> None:
         start = date(2020, 1, 1)
         events = tuple(
@@ -177,8 +240,85 @@ class EventConstructionTests(unittest.TestCase):
         self.assertEqual(result["split"]["purged_boundary_events"], 1)
         self.assertEqual(result["split"]["out_of_sample_event_observations"], 1)
 
+    def test_finite_returns_that_overflow_summary_are_marked_unavailable(self) -> None:
+        start = date(2020, 1, 1)
+        events = tuple(
+            ForwardEvent(
+                date=start + timedelta(days=index),
+                forward_return=1e308 if index % 2 == 0 else 0.0,
+                low_state=index % 2 == 0,
+                percentile=0.1 if index % 2 == 0 else 0.8,
+                history_count=300,
+                outcome_date=start + timedelta(days=index + 1),
+            )
+            for index in range(40)
+        )
+
+        result = summarize_event_records(
+            events,
+            split_date=start + timedelta(days=30),
+            horizon=63,
+            evidence_eligible=True,
+            bootstrap_repetitions=9,
+        )
+
+        summary = result["all_sample"]["unconditional"]
+        self.assertEqual(result["evidence_status"], "unavailable")
+        self.assertEqual(result["numeric_reason"], "unrepresentable_return_statistic")
+        self.assertEqual(summary["sample_count"], 40)
+        self.assertEqual(summary["unavailable_sample_count"], 0)
+        self.assertIsNone(summary["mean"])
+        json.dumps(result, ensure_ascii=False, allow_nan=False)
+
 
 class ResearchProtocolTests(unittest.TestCase):
+    def test_unrepresentable_forward_return_is_explicit_and_horizon_scoped(self) -> None:
+        prepared = _counterexample_prepared()
+        start = date(2023, 1, 1)
+
+        events = build_forward_events(
+            prepared.history.points,
+            prepared.selected.points,
+            horizon=63,
+        )
+        affected = next(event for event in events if event.date == start + timedelta(days=251))
+
+        self.assertEqual(len(prepared.selected.points), 400)
+        self.assertEqual(
+            [point.ratio for point in prepared.selected.points],
+            [1.0] * 400,
+        )
+        self.assertEqual(affected.forward_return, None)
+        self.assertEqual(
+            affected.forward_return_unavailable_reason,
+            "unrepresentable_forward_return",
+        )
+
+        result = run_research(
+            prepared,
+            event_bootstrap_repetitions=9,
+            structural_bootstrap_repetitions=9,
+        )
+
+        self.assertEqual(
+            result["evidence_status"]["H3a_low_quantile_3m"],
+            "unavailable",
+        )
+        self.assertEqual(
+            result["event_study"]["horizons"]["63"]["unavailable_event_count"],
+            1,
+        )
+        self.assertEqual(
+            result["event_study"]["horizons"]["126"]["evidence_status"],
+            "insufficient_data",
+        )
+        self.assertEqual(
+            result["event_study"]["horizons"]["252"]["evidence_status"],
+            "insufficient_data",
+        )
+        self.assertIn("unrepresentable_numeric_result", result["risk_flags"])
+        json.dumps(result, ensure_ascii=False, allow_nan=False)
+
     def test_short_history_forces_every_hypothesis_to_insufficient_data(self) -> None:
         raw = RawMarketData(
             source=SINA_METADATA,

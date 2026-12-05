@@ -46,8 +46,12 @@ class WebTests(unittest.TestCase):
         page = render_dashboard_html(snapshot())
         for text in ("<!doctype html>", "只读研究工作台", "23.75", "<svg", "polyline", "不构成投资建议"):
             self.assertIn(text, page)
-        for text in ("http-equiv=\"refresh\"", "<script", 'id="auto-refresh"', 'src="http', 'href="http'):
+        for text in ("http-equiv=\"refresh\"", "<script src=", "data-interval=", 'id="auto-refresh"', 'src="http', 'href="http'):
             self.assertNotIn(text, page)
+        self.assertIn("connect-src 'none'", page)
+        self.assertIn('id="plot-data"', page)
+        self.assertIn('id="point-rows" data-update="points"><tr>', page)
+        self.assertIn('name="period"', page)
 
     def test_live_shell_loads_without_waiting_for_data_and_health_is_independent(self):
         calls = []
@@ -61,6 +65,8 @@ class WebTests(unittest.TestCase):
             self.assertEqual(calls, [])
             self.assertIn('id="auto-refresh"', shell)
             self.assertIn('role="status"', shell)
+            self.assertIn("connect-src 'self'", shell)
+            self.assertIn('<a href="/snapshot">', shell)
             self.assertNotIn('http-equiv="refresh"', shell)
             self.assertEqual(json.loads(get(url + "/health")), {"status": "ok"})
             self.assertIn("23.75", get(url + "/snapshot"))

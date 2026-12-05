@@ -12,7 +12,7 @@ from typing import Mapping
 from urllib.parse import urlsplit
 
 from .cache import CacheError, DataUnavailableError
-from .dashboard import render_report
+from .dashboard import render_report, render_stamp
 from .dataset import DataQualityError
 from .providers import ProviderError
 
@@ -33,8 +33,10 @@ def render_dashboard_html(
     live = bool(refresh_seconds and refresh_seconds > 0)
     ready = payload is not None
     controls = ""
-    script = ""
     status = ""
+    interval = f' data-interval="{int(refresh_seconds) * 1000}"' if live else ""
+    script = f'<script{interval}>{_asset("dashboard.js")}</script>' if live or ready else ""
+    connect = "'self'" if live else "'none'"
     if live:
         controls = '''<div class="refresh-controls" hidden>
 <button type="button" class="refresh-button" id="refresh-button">立即刷新</button>
@@ -44,21 +46,22 @@ def render_dashboard_html(
 <p id="refresh-status" class="refresh-status" role="status"></p>
 <p id="refresh-context" class="refresh-context"{' hidden' if ready or not context else ''}>{html.escape(context)}</p>
 </div><noscript><p class="page"><a href="/snapshot">查看最新静态快照</a></p></noscript>'''
-        script = f'<script data-interval="{int(refresh_seconds) * 1000}">{_asset("dashboard.js")}</script>'
     elif error:
         status = f'''<section class="page status-area" data-state="error"><h2>暂时无法读取研究数据</h2>
 <p>{html.escape(error)}</p><a href="/snapshot">重新读取快照</a></section>'''
     return f'''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light dark"><title>金油比 · goratio 只读研究工作台</title>
-<style>{_asset("dashboard.css")}</style></head><body>
-<a class="skip-link" href="#main">跳到研究数据</a>
-<header class="topbar"><div class="page topbar-inner"><div class="brand">
-<span class="brand-name" translate="no">goratio</span><h1>金油比研究工作台</h1></div>{controls}</div></header>
-{status}
-<main id="main" class="page report" tabindex="-1" data-ready="{str(ready).lower()}">{render_report(payload)}</main>
-<footer class="page footer"><p>仅供历史统计研究与方法复现，不构成投资建议。</p></footer>
+<meta name="color-scheme" content="light dark"><title>黄金与原油的历史比值 · goratio 只读研究工作台</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src {connect}; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="data:,"><style>{_asset("dashboard.css")}</style></head><body>
+<a class="skip" href="#main">跳到研究数据</a>
+<header class="topbar"><div class="wrap topbar-inner"><div class="brand-group">
+<span class="wordmark" translate="no"><span class="brand-mark" aria-hidden="true"><i></i></span>goratio</span>
+<span class="chip">{'本地工作台' if live else '静态快照'}</span></div>{render_stamp(payload)}</div></header>
+<div class="wrap refresh-bar">{controls}{status}</div>
+<main id="main" class="wrap sheet report" tabindex="-1" data-ready="{str(ready).lower()}">{render_report(payload)}</main>
+<footer class="footer"><div class="wrap footer-inner"><p><strong>goratio</strong> {'本地只读研究工作台' if live else '离线快照，读取本文件保存的数据。'}</p><p>仅供历史统计研究与方法复现，不构成投资建议。</p></div></footer>
 {script}</body></html>
 '''
 
@@ -143,7 +146,7 @@ def make_dashboard_server(
             if path == "/snapshot":
                 self.reply(200, render_dashboard_html(current))
                 return
-            fragment = render_report(current)
+            fragment = render_stamp(current) + render_report(current)
             tag = '"' + hashlib.sha256(fragment.encode()).hexdigest() + '"'
             if self.headers.get("If-None-Match") == tag:
                 self.reply(304, "", etag=tag)

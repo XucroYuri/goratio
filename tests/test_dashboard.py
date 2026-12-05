@@ -1,3 +1,4 @@
+import json
 import re
 import unittest
 from html.parser import HTMLParser
@@ -69,13 +70,15 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(full.structure, absent.structure)
         self.assertCountEqual(absent.slots, [
             "ratio", "observation", "chart", "verdict", "horizons", "acceptance",
-            "factors", "basis", "risks", "history", "method",
+            "factors", "basis", "risks", "history", "method", "gold", "oil", "count", "legend",
+            "readout", "summary", "caption", "points", "coverage", "quality", "audit", "cache",
+            "window", "rank", "rolling", "limits", "research-sample", "attribution",
         ])
         self.assertCountEqual(absent.motion, ["ratio", "chart", "verdict"])
         for report in (absent, short, full):
             self.assertEqual(report.nested_slots, [])
             self.assertTrue(set(report.focusable_in_slots) <= {"details", "summary"})
-            self.assertEqual(sum(tag == "summary" for tag, _ in report.structure), 2)
+            self.assertEqual(sum(tag == "summary" for tag, _ in report.structure), 3)
 
     def test_history_opens_only_the_latest_calendar_month(self):
         markup = render_report({"series": [
@@ -186,6 +189,14 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn("2024-01-04", history)
         self.assertNotIn("2024-01-05", history)
 
+    def test_supplemental_breaks_cannot_extend_chart_or_displace_valid_observations(self):
+        series = [{"date": f"2024-01-0{i}", "ratio": 25} for i in (2, 3, 4)]
+        original = render_report({"series": series})
+        self.assertEqual(render_report({
+            "series": series,
+            "series_break_dates": ["2024-01-01", "2024-01-03", "2024-01-05", "unknown", None],
+        }), original)
+
     def test_record_without_a_date_does_not_join_surrounding_samples(self):
         markup = render_report({"series": [
             {"date": "2024-01-02", "ratio": 21},
@@ -205,7 +216,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(len(paths), 1)
         first, second, last = [tuple(map(float, point.split(","))) for point in paths[0].split()]
         self.assertAlmostEqual((second[0] - first[0]) / (last[0] - first[0]), 3 / 4, places=4)
-        height = float(re.search(r'viewBox="0 0 [\d.]+ ([\d.]+)"', markup).group(1))
+        height = float(re.search(r'<svg id="plot-svg" viewBox="0 0 [\d.]+ ([\d.]+)"', markup).group(1))
         self.assertEqual([first[1], second[1], last[1]], [height / 2] * 3)
         self.assertIn("首个观测值", markup)
         self.assertNotIn("缺失或无效记录处断开", markup)
@@ -228,6 +239,54 @@ class DashboardTests(unittest.TestCase):
         self.assertNotRegex(markup, r'(?i)\bnan\b')
         self.assertIn("暂无有效比值", markup)
         self.assertIn("没有可绘制的有效金油比观测", markup)
+
+    def model(self, markup):
+        return json.loads(re.search(r'<script type="application/json" id="plot-data">(.*?)</script>', markup).group(1))
+
+    def test_calendar_windows_clamp_to_month_end_and_share_one_linear_scale(self):
+        dates = ["2023-05-30", "2023-05-31", "2023-11-29", "2023-11-30", "2024-02-28", "2024-02-29", "2024-05-31", "2024-06-01"]
+        markup = render_report({
+            "series": [{"date": d, "ratio": i + 21} for i, d in enumerate(dates)],
+            "series_break_dates": ["2024-03-01"],
+            "actual_period": ["2014-05-31", "2024-05-31"], "observation_count": 2180,
+            "ratio": {"as_of": "2024-05-31", "gold_close": 2123.45678, "oil_close": 83.1,
+                      "rolling_window": "5y", "rolling_observation_count": 1000,
+                      "rolling_center": 40, "historical_percentile": 0.425, "deviation": -0.325},
+        })
+        model = self.model(markup)
+        for months, start, count in ((3, dates[5], 2), (6, dates[3], 4), (12, dates[1], 6)):
+            window = model["windows"][str(months)]
+            self.assertEqual(window["start"], start)
+            selected = model["points"][window["first"]:]
+            self.assertEqual(len(selected), count)
+            self.assertEqual([p["date"] for p in selected], dates[dates.index(start):-1])
+            self.assertNotEqual(selected[-2]["run"], selected[-1]["run"])
+            self.assertLess(model["reference"], min(p["y"] for p in selected))
+        self.assertIn('id="gold-close" data-update="gold">2,123.45678', markup)
+        self.assertIn('id="oil-close" data-update="oil">83.10', markup)
+        for text in ("42.50%", "−32.50%", "40.00", "2,180 个共同交易日", "1,000 个共同交易日", "静态水平线"):
+            self.assertIn(text, markup)
+        rows = markup.split('id="point-rows" data-update="points">', 1)[1].split('</tbody>', 1)[0]
+        self.assertEqual(re.findall(r'<time datetime="([^"]+)"', rows), dates[-2:0:-1])
+
+    def test_short_unknown_and_overflow_results_remain_distinct(self):
+        report = {"ratio": {"as_of": "2024-02-29", "rolling_window": "5y", "rolling_observation_count": 2,
+                            "full_period_reference": {"center": 999, "percentile": 0.9}},
+                  "series": [{"date": "2024-02-28", "ratio": 1e-308}, {"date": "2024-02-29", "ratio": 1.7e308}],
+                  "evidence": {"horizons": {"63": {"evidence_status": "unavailable", "numeric_reason": "unrepresentable_return_statistic"},
+                                           "126": {"evidence_status": "unknown", "gates": {"out_of_sample_episode_count": 0}},
+                                           "252": {"evidence_status": "insufficient_data"}}}}
+        markup = render_report(report)
+        model = self.model(markup)
+        self.assertIsNone(model["reference"])
+        self.assertNotIn('class="chart-reference"', markup)
+        self.assertNotIn('class="percent-scale"', markup)
+        self.assertNotIn('999', markup.split('id="median-value"', 1)[1].split('</b>', 1)[0])
+        self.assertEqual([p["value"] for p in model["points"]], ['1e-308', '1.7e+308'])
+        self.assertNotRegex(markup, r'(?i)\b(?:nan|inf(?:inity)?)\b')
+        for text in ("窗口内不足 252", "不可评估（数值超出可表示范围）", "收益统计中间量超出可表示范围", "未知（unknown）", "0 / 未提供", "数据不足"):
+            self.assertIn(text, markup)
+        self.assertEqual(len(self.model(render_report({"series": [None, {"date": "?"}]}))["points"]), 0)
 
     def test_fresh_provenance_is_distinguished_from_exported_source_id(self):
         for provenance, text in (("online", "在线获取"), ("user_csv", "导入 CSV")):
